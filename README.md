@@ -15,6 +15,7 @@ The GenVoice team's plugin for task notes in a shared Obsidian vault.
 | **Set Task Status** (editor menu, and a command you can bind to a hotkey) | You pick a status | The same choices, for the note you are in |
 | **Assign Task To** (editor menu) | You pick a collaborator | `assignedTo` and `people`; choices are the notes in `All/Collaborators/` |
 | **Validate People in Folder** (command) | You run it | People clean-up for every note in the active note's folder and its subfolders |
+| **WeCom notifications** | You assign a task or change its status | Nothing in the vault: a message is posted to the team's WeCom group, see [below](#wecom-notifications-since-1043) |
 
 The folders and keywords can be changed in the plugin settings. Dashboards built on these properties need the Dataview plugin.
 
@@ -40,6 +41,53 @@ When the vault is synced by SyncHub, the plugin reads the two files SyncHub keep
 
 In a vault without SyncHub nothing is restricted.
 
+## WeCom notifications (since 1.0.43)
+
+When you assign a task to someone, or change the status of a task, the plugin posts one message to a WeCom (企业微信) group and mentions the people concerned. There is no server involved: the message is sent by the computer on which the change was made.
+
+### Setting it up
+
+1. In the WeCom group, add a message push (消息推送, formerly "group robot") and copy its webhook address.
+2. In the vault, create the settings note `All/wecom.md` with these properties (the path can be changed in the plugin settings):
+
+   ```yaml
+   ---
+   wecomKey: 00000000-0000-0000-0000-000000000000   # the key, or the whole webhook address
+   notify: [assigned, status]   # optional. Both by default
+   folders: [Web, Servers]      # optional. Only notes in these folders; every folder by default
+   exclude: [Web/Private]       # optional. Notes in these folders are never announced
+   skipStatus: [archived]       # optional. Statuses that are not announced; `archived` by default
+   language: zh                 # optional. zh (default) or en
+   ---
+   ```
+
+3. In each note in `All/Collaborators/`, add the property `wecom` with that person's WeCom account id (成员账号). Someone without it is named in the message but not mentioned.
+
+Everyone who syncs the vault gets these settings; nobody configures anything on their own computer. To check the key, run the command **Send a WeCom test notification**. The test message mentions you, so it also tells you whether the account id in your own collaborator note is right.
+
+### What is sent, and when
+
+| You do | Message | Who is mentioned |
+| --- | --- | --- |
+| Add someone to `assignedTo` (menu, properties panel, or typing the name) | `mark 把《Fix login》指派给了 wang` | The people you added |
+| Change `status` | `mark 把《Fix login》的状态从 open 改成了 closed` | Everyone in `assignedTo` and `createdBy` |
+
+The text names people as they are named in the vault. The mention itself is added by WeCom at the end of the message (`@` and the person's WeCom name), for everyone whose collaborator note has a `wecom` account id: the plugin sends a text message with those ids in its `mentioned_list`.
+
+- **Only your own changes on this computer send anything.** A change that arrives by sync never does, so each change is announced once, by the computer where it was made. This is the same rule the plugin follows for its automatic edits.
+- **One message per note, after it has been quiet for 15 seconds.** Everything you changed in that time goes into one message, and a change you undid is not announced. You are never mentioned for your own change, and a change that concerns nobody but you sends nothing.
+- A status that is filled in for the first time is not a change. `archived` is not announced unless `skipStatus` says otherwise.
+- The message holds your username, the title and path of the note, the names and the two statuses. Never the text of the note.
+- A message that cannot be delivered (you are offline) is kept on this computer and sent later; after a day it is dropped. When you quit Obsidian, whatever is still waiting is sent right away.
+- In a SyncHub vault, a note you cannot write to sends nothing.
+- **Send notifications from this computer** in the plugin settings turns it off for one computer.
+
+Without a server there are no scheduled reminders (due dates, daily summaries) and no private messages: a WeCom webhook can only post to its group.
+
+### Keeping the key safe
+
+Anyone who has the key can post to the group. It belongs in the vault and nowhere public: not in this repository, not in an issue, not in a screenshot. The plugin only ever posts to WeCom's own address (`qyapi.weixin.qq.com`), whatever the settings note says, so editing that note cannot send the messages anywhere else. When someone leaves the team, replace the message push in the group and put the new key in the settings note.
+
 ## Development
 
 ```
@@ -50,8 +98,8 @@ npm run dev     # rebuild on change
 ```
 
 - `main.ts` wires Obsidian's events to the features.
-- `src/logic.ts`, `src/frontmatter.ts` and `src/people.ts` hold the decisions and the text rewriting as plain functions with no Obsidian imports. They are what the unit tests cover.
-- `test/fake-obsidian.mjs` is the fake Obsidian. It fires events in the order the real application does (measured on Obsidian 1.15.1); `test/plugin.test.mjs` uses it to check what the plugin does when you type, and what it leaves alone when a change arrives by sync.
+- `src/logic.ts`, `src/frontmatter.ts`, `src/people.ts` and `src/notify.ts` hold the decisions, the text rewriting and the notification rules as plain code with no Obsidian imports. They are what the unit tests cover.
+- `test/fake-obsidian.mjs` is the fake Obsidian. It fires events in the order the real application does (measured on Obsidian 1.15.1); `test/plugin.test.mjs` uses it to check what the plugin does when you type, and what it leaves alone when a change arrives by sync; `test/wecom.test.mjs` does the same for the notifications, with a fake network.
 
 `main.js` is committed: it is the file that gets installed. Rebuild it before committing a change to the source, and raise `version` in `manifest.json`.
 

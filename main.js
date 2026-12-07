@@ -41,7 +41,9 @@ var DEFAULT_SETTINGS = {
   templateFolderPath: "All/Templates/",
   dataviewHeaderLine: "---",
   templateDetectionStr: "type: task",
-  peopleStr: "people:"
+  peopleStr: "people:",
+  notifyEnabled: true,
+  notifyConfigPath: "All/wecom.md"
 };
 var TextPluginSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
@@ -110,6 +112,23 @@ var TextPluginSettingTab = class extends import_obsidian.PluginSettingTab {
           this.plugin.settings.topLevelLine = DEFAULT_SETTINGS.topLevelLine;
         } else {
           this.plugin.settings.topLevelLine = input;
+        }
+        await this.plugin.saveSettings();
+      })
+    );
+    containerEl.createEl("h1", { text: "WeCom Notifications" });
+    new import_obsidian.Setting(containerEl).setName("Send notifications from this computer").setDesc("When you assign a task or change its status, a message goes to the WeCom group set up in the settings note. Notes changed by other people never send anything from here.").addToggle(
+      (toggle) => toggle.setValue(this.plugin.settings.notifyEnabled).onChange(async (value) => {
+        this.plugin.settings.notifyEnabled = value;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Settings note").setDesc("The shared note whose properties hold the WeCom key (wecomKey) and what to notify about.").addText(
+      (text) => text.setPlaceholder("default: All/wecom.md").setValue(this.plugin.settings.notifyConfigPath).onChange(async (input) => {
+        if (input.trim().localeCompare("") == 0) {
+          this.plugin.settings.notifyConfigPath = DEFAULT_SETTINGS.notifyConfigPath;
+        } else {
+          this.plugin.settings.notifyConfigPath = input.trim();
         }
         await this.plugin.saveSettings();
       })
@@ -605,14 +624,14 @@ function parseScalar(raw) {
     const rest = s.slice(i + 1).trim();
     return rest === "" || rest.startsWith("#") ? out : void 0;
   }
-  const plain = s.replace(/[ \t]+#.*$/, "");
-  if (/^(~|null|Null|NULL)$/.test(plain))
+  const plain2 = s.replace(/[ \t]+#.*$/, "");
+  if (/^(~|null|Null|NULL)$/.test(plain2))
     return null;
-  if (/^[[\]{}&*!|>%@`,]/.test(plain) || /^[-?]([ \t]|$)/.test(plain))
+  if (/^[[\]{}&*!|>%@`,]/.test(plain2) || /^[-?]([ \t]|$)/.test(plain2))
     return void 0;
-  if (/:([ \t]|$)/.test(plain))
+  if (/:([ \t]|$)/.test(plain2))
     return void 0;
-  return plain;
+  return plain2;
 }
 function parseFlowList(s) {
   var _a;
@@ -698,8 +717,8 @@ function readFrontmatterList(text, key) {
   return { items: parseListValue(inline, rest) };
 }
 function yamlScalar(value) {
-  const plain = /^[\p{L}_][\p{L}\p{N}_ .-]*$/u.test(value) && !value.endsWith(" ") && !/^(true|false|null|yes|no|on|off|y|n)$/i.test(value);
-  return plain ? value : JSON.stringify(value);
+  const plain2 = /^[\p{L}_][\p{L}\p{N}_ .-]*$/u.test(value) && !value.endsWith(" ") && !/^(true|false|null|yes|no|on|off|y|n)$/i.test(value);
+  return plain2 ? value : JSON.stringify(value);
 }
 function renderList(key, values) {
   if (values.length === 0)
@@ -822,10 +841,458 @@ async function validatePeopleInFolder(app, settings, folderPath, known, mayEdit)
   new import_obsidian5.Notice(`Validated ${files.length} files: ${changed} updated${readOnly}`);
 }
 
+// src/notify.ts
+var QUIET_MS = 15e3;
+var MAX_AGE_MS = 24 * 36e5;
+var SEND_GAP_MS = 4e3;
+var RETRY_MS = 3e4;
+var ERROR_PAUSE_MS = 6e4;
+var MAX_TRIES = 5;
+var POST_TIMEOUT_MS = 2e4;
+var MAX_TITLE_CHARS = 80;
+var MAX_CONTENT_BYTES = 2e3;
+var MAX_STORED = 200;
+var WEBHOOK = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=";
+function parseKey(raw) {
+  if (typeof raw !== "string")
+    return null;
+  let value = raw.trim();
+  const url = /^https:\/\/qyapi\.weixin\.qq\.com\/cgi-bin\/webhook\/send\?key=([^&#\s]+)$/.exec(value);
+  if (url)
+    value = url[1];
+  return /^[A-Za-z0-9-]{16,64}$/.test(value) ? value : null;
+}
+function folderList(raw) {
+  return asList(raw).map((entry) => entry.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter((entry) => entry !== "");
+}
+function parseNotifyConfig(frontmatter) {
+  if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter))
+    return null;
+  const fm = frontmatter;
+  const key = parseKey(fm.wecomKey);
+  if (key === null)
+    return null;
+  const events = asList(fm.notify).map((entry) => entry.trim().toLowerCase()).filter((entry) => entry !== "");
+  const skip = Object.prototype.hasOwnProperty.call(fm, "skipStatus") && fm.skipStatus !== null ? asList(fm.skipStatus).map((entry) => entry.trim().toLowerCase()).filter((entry) => entry !== "") : ["archived"];
+  return {
+    key,
+    assigned: events.length === 0 || events.includes("assigned"),
+    status: events.length === 0 || events.includes("status"),
+    folders: folderList(fm.folders),
+    exclude: folderList(fm.exclude),
+    skipStatus: skip,
+    language: typeof fm.language === "string" && fm.language.trim().toLowerCase() === "en" ? "en" : "zh"
+  };
+}
+function inFolder(path, folder) {
+  return path === folder || path.startsWith(folder + "/");
+}
+function inScope(path, config) {
+  if (config.exclude.some((folder) => inFolder(path, folder)))
+    return false;
+  return config.folders.length === 0 || config.folders.some((folder) => inFolder(path, folder));
+}
+function parseWecomId(raw) {
+  const value = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw.trim() : "";
+  return /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$/.test(value) ? value : null;
+}
+var NO_FIELDS = Object.freeze({ assignedTo: [], createdBy: [], status: null });
+function pickFields(frontmatter, known) {
+  if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter))
+    return NO_FIELDS;
+  const fm = frontmatter;
+  const raw = typeof fm.status === "string" ? fm.status.trim() : typeof fm.status === "number" ? String(fm.status) : "";
+  const assignedTo = cleanNames(asList(fm.assignedTo), known);
+  const createdBy = cleanNames(asList(fm.createdBy), known);
+  if (assignedTo.length === 0 && createdBy.length === 0 && raw === "")
+    return NO_FIELDS;
+  return { assignedTo, createdBy, status: raw === "" ? null : raw };
+}
+function utf8Bytes(text) {
+  return new TextEncoder().encode(text).length;
+}
+function titleOf(path) {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  const title = name.toLowerCase().endsWith(".md") ? name.slice(0, -3) : name;
+  const chars = Array.from(title);
+  return chars.length > MAX_TITLE_CHARS ? chars.slice(0, MAX_TITLE_CHARS).join("") + "\u2026" : title;
+}
+function plain(text) {
+  return text.replace(/<@/g, "< @");
+}
+function unique2(values) {
+  return Array.from(new Set(values));
+}
+function renderMessage(parts, wecom, language) {
+  const names = (list) => list.map(plain).join(language === "en" ? ", " : "\u3001");
+  const title = plain(titleOf(parts.path));
+  const actor = plain(parts.actor);
+  const unreachable = parts.others.filter((name) => !wecom.has(name));
+  const tail = unreachable.length > 0 ? ` ${unreachable.map((name) => `@${plain(name)}`).join(" ")}` : "";
+  let line;
+  if (language === "en") {
+    const status = parts.status ? `from ${plain(parts.status.from)} to ${plain(parts.status.to)}` : "";
+    if (parts.assigned.length > 0 && parts.status)
+      line = `${actor} assigned "${title}" to ${names(parts.assigned)} and changed its status ${status}${tail}`;
+    else if (parts.assigned.length > 0)
+      line = `${actor} assigned "${title}" to ${names(parts.assigned)}`;
+    else
+      line = `${actor} changed the status of "${title}" ${status}${tail}`;
+  } else {
+    const status = parts.status ? `\u4ECE ${plain(parts.status.from)} \u6539\u6210\u4E86 ${plain(parts.status.to)}` : "";
+    if (parts.assigned.length > 0 && parts.status)
+      line = `${actor} \u628A\u300A${title}\u300B\u6307\u6D3E\u7ED9\u4E86 ${names(parts.assigned)}\uFF0C\u72B6\u6001${status}${tail}`;
+    else if (parts.assigned.length > 0)
+      line = `${actor} \u628A\u300A${title}\u300B\u6307\u6D3E\u7ED9\u4E86 ${names(parts.assigned)}`;
+    else
+      line = `${actor} \u628A\u300A${title}\u300B\u7684\u72B6\u6001${status}${tail}`;
+  }
+  const mentions = unique2([...parts.assigned, ...parts.others].map((name) => wecom.get(name)).filter((id) => id !== void 0));
+  const full = `${line}
+${plain(parts.path)}`;
+  const content = utf8Bytes(full) <= MAX_CONTENT_BYTES ? full : line;
+  return { content: mentions.length > 0 ? content + "\n" : content, mentions };
+}
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out")), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+var Notifier = class {
+  constructor(deps) {
+    this.deps = deps;
+    this.config = null;
+    this.invalidConfig = false;
+    // 设置笔记在，但是里面的 key 不能用
+    this.enabled = true;
+    this.actor = "";
+    this.snapshots = /* @__PURE__ */ new Map();
+    // 笔记路径 → 上一次索引时的内容
+    this.created = /* @__PURE__ */ new Set();
+    // 刚出现、还没索引过的笔记：它之前什么都没有
+    this.localSaves = /* @__PURE__ */ new Map();
+    // 笔记路径 → 这台电脑刚保存、还没索引
+    this.pending = /* @__PURE__ */ new Map();
+    // 还在等安静下来的改动
+    this.outbox = [];
+    // 等着发的消息
+    this.warned = /* @__PURE__ */ new Set();
+    this.busy = false;
+    this.pauseUntil = Number.NEGATIVE_INFINITY;
+    this.lastSentAt = Number.NEGATIVE_INFINITY;
+    this.restore();
+  }
+  // ---------------------------------------------------------------- 设置
+  // config 为 null：没有设置笔记（invalid 为 false），或者设置笔记里的 key 不能用（invalid 为 true）
+  setConfig(config, invalid = false) {
+    this.config = config;
+    this.invalidConfig = config === null && invalid;
+    if (config !== null) {
+      this.warned.delete("config");
+      this.pauseUntil = Number.NEGATIVE_INFINITY;
+    }
+  }
+  // 这台电脑要不要发通知。关掉时把还没发的也丢掉
+  setEnabled(enabled) {
+    this.enabled = enabled;
+    if (!enabled && (this.pending.size > 0 || this.outbox.length > 0)) {
+      this.pending.clear();
+      this.outbox = [];
+      this.persist();
+    }
+  }
+  setActor(username) {
+    this.actor = username;
+    this.warned.delete("username");
+  }
+  get waiting() {
+    return this.pending.size + this.outbox.length;
+  }
+  // ---------------------------------------------------------------- 笔记的变化
+  // 插件启动时、打开一篇笔记时：记下它现在的内容（已经记过的不动）
+  seed(path, fields) {
+    if (!this.snapshots.has(path))
+      this.snapshots.set(path, fields);
+  }
+  // 库里新出现了一篇笔记
+  noteCreated(path) {
+    if (!this.snapshots.has(path))
+      this.created.add(path);
+  }
+  // 文件保存了。local：是不是这台电脑刚刚写下的
+  saved(path, local) {
+    if (local)
+      this.localSaves.set(path, this.deps.now());
+    else
+      this.localSaves.delete(path);
+  }
+  // Obsidian 重新索引了这篇笔记。known：协作者名单加自己（小写）
+  indexed(path, fields, known) {
+    var _a;
+    const now = this.deps.now();
+    const before = (_a = this.snapshots.get(path)) != null ? _a : this.created.has(path) ? NO_FIELDS : void 0;
+    this.created.delete(path);
+    this.snapshots.set(path, fields);
+    const savedAt = this.localSaves.get(path);
+    this.localSaves.delete(path);
+    if (savedAt === void 0 || now - savedAt >= INDEX_WAIT_MS)
+      return;
+    if (before === void 0 || !this.enabled)
+      return;
+    const added = fields.assignedTo.filter((name) => known.has(name) && !before.assignedTo.includes(name));
+    const removed = before.assignedTo.filter((name) => !fields.assignedTo.includes(name));
+    const statusChanged = before.status !== fields.status;
+    let entry = this.pending.get(path);
+    if (!entry && added.length === 0 && !statusChanged)
+      return;
+    if (this.config === null) {
+      if (this.invalidConfig)
+        this.warnOnce("config", "WeCom notifications are off: the key in the settings note is missing or not valid");
+      return;
+    }
+    if (!entry) {
+      entry = { path, added: [], statusTo: fields.status, lastAt: now };
+      this.pending.set(path, entry);
+    }
+    const kept = entry.added.filter((name) => !removed.includes(name));
+    entry.added = [...kept, ...added.filter((name) => !kept.includes(name))];
+    if (statusChanged) {
+      if (entry.statusFrom === void 0)
+        entry.statusFrom = before.status;
+      entry.statusTo = fields.status;
+    }
+    entry.lastAt = now;
+    this.persist();
+  }
+  renamed(from, to) {
+    const fields = this.snapshots.get(from);
+    if (fields !== void 0) {
+      this.snapshots.delete(from);
+      this.snapshots.set(to, fields);
+    }
+    if (this.created.delete(from))
+      this.created.add(to);
+    const savedAt = this.localSaves.get(from);
+    if (savedAt !== void 0) {
+      this.localSaves.delete(from);
+      this.localSaves.set(to, savedAt);
+    }
+    const entry = this.pending.get(from);
+    if (entry) {
+      this.pending.delete(from);
+      entry.path = to;
+      this.pending.set(to, entry);
+      this.persist();
+    }
+  }
+  removed(path) {
+    this.snapshots.delete(path);
+    this.created.delete(path);
+    this.localSaves.delete(path);
+    if (this.pending.delete(path))
+      this.persist();
+  }
+  // ---------------------------------------------------------------- 发送
+  // 每隔几秒调用一次：安静下来的改动写成消息，再发一条
+  async tick() {
+    this.compose(false);
+    await this.send(1);
+  }
+  // 退出 Obsidian 之前：不等了，能发的都发掉；发不出去的已经存下，下次打开时再发
+  async flush() {
+    this.compose(true);
+    await this.send(15);
+  }
+  // 发一条测试消息，返回给本人看的结果
+  async sendTest() {
+    if (this.config === null)
+      return this.invalidConfig ? "The key in the settings note is missing or not valid" : "No settings note found";
+    const id = this.deps.people().wecom.get(this.actor.trim().toLowerCase());
+    const actor = plain(this.actor.trim() || "someone");
+    const text = this.config.language === "en" ? `Test message from ${actor} (GenVoice plugin)` : `${actor} \u53D1\u6765\u4E00\u6761\u6D4B\u8BD5\u6D88\u606F\uFF08GenVoice \u63D2\u4EF6\uFF09`;
+    const message = id === void 0 ? { content: text, mentions: [] } : { content: text + "\n", mentions: [id] };
+    const outcome = await this.post(this.config.key, message);
+    if (outcome === "failed")
+      return "Could not reach WeCom";
+    if (outcome !== "ok")
+      return `WeCom did not accept the message: ${outcome.message} (${outcome.code})`;
+    return id === void 0 ? "Test notification sent. Nobody is mentioned: your collaborator note has no WeCom account (wecom)" : `Test notification sent. It should mention you (WeCom account ${id}); if it does not, that account is not right`;
+  }
+  compose(force) {
+    const now = this.deps.now();
+    let changed = false;
+    for (const entry of [...this.pending.values()]) {
+      if (!force && now - entry.lastAt < QUIET_MS)
+        continue;
+      this.pending.delete(entry.path);
+      changed = true;
+      const message = this.write(entry);
+      if (message !== null)
+        this.outbox.push({ ...message, at: now, tries: 0, nextAt: now });
+    }
+    if (changed)
+      this.persist();
+  }
+  // 一篇笔记这段时间的改动 → 消息；不该发时返回 null
+  write(entry) {
+    const config = this.config;
+    if (!this.enabled || config === null || !inScope(entry.path, config))
+      return null;
+    const current = this.snapshots.get(entry.path);
+    if (current === void 0)
+      return null;
+    const actor = this.actor.trim();
+    const me = actor.toLowerCase();
+    if (me === "" || me === "placeholder") {
+      this.warnOnce("username", "WeCom notification not sent: set your username in the GenVoice plugin settings first");
+      return null;
+    }
+    const people = this.deps.people();
+    const assigned = config.assigned ? entry.added.filter((name) => name !== me && current.assignedTo.includes(name)) : [];
+    let status = null;
+    if (config.status && typeof entry.statusFrom === "string" && entry.statusTo !== null && entry.statusFrom !== entry.statusTo && current.status === entry.statusTo && !config.skipStatus.includes(entry.statusTo.toLowerCase())) {
+      status = { from: entry.statusFrom, to: entry.statusTo };
+    }
+    const others = status ? unique2([...current.assignedTo, ...current.createdBy]).filter((name) => name !== me && !assigned.includes(name) && people.names.has(name)) : [];
+    if (assigned.length === 0 && (status === null || others.length === 0))
+      return null;
+    return renderMessage({ actor, path: entry.path, assigned, status, others }, people.wecom, config.language);
+  }
+  async send(limit) {
+    if (this.busy)
+      return;
+    this.busy = true;
+    try {
+      for (let sent = 0; sent < limit; sent++) {
+        const now = this.deps.now();
+        const fresh = this.outbox.filter((message) => now - message.at < MAX_AGE_MS);
+        if (fresh.length !== this.outbox.length) {
+          this.outbox = fresh;
+          this.persist();
+        }
+        const config = this.config;
+        if (!this.enabled || config === null || now < this.pauseUntil)
+          return;
+        if (limit === 1 && now - this.lastSentAt < SEND_GAP_MS)
+          return;
+        const next = this.outbox.find((message) => message.nextAt <= now);
+        if (!next)
+          return;
+        this.lastSentAt = now;
+        const outcome = await this.post(config.key, next);
+        const after = this.deps.now();
+        if (outcome === "ok") {
+          this.outbox = this.outbox.filter((message) => message !== next);
+          this.persist();
+          continue;
+        }
+        if (outcome === "failed") {
+          this.pauseUntil = after + RETRY_MS;
+          return;
+        }
+        next.tries++;
+        next.nextAt = after + ERROR_PAUSE_MS;
+        this.pauseUntil = after + ERROR_PAUSE_MS;
+        if (next.tries >= MAX_TRIES)
+          this.outbox = this.outbox.filter((message) => message !== next);
+        this.persist();
+        this.warnOnce("rejected", `WeCom did not accept a notification: ${outcome.message} (${outcome.code})`);
+        return;
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+  async post(key, message) {
+    var _a;
+    try {
+      const text = message.mentions.length > 0 ? { content: message.content, mentioned_list: message.mentions } : { content: message.content };
+      const result = await withTimeout(
+        this.deps.post(WEBHOOK + encodeURIComponent(key), JSON.stringify({ msgtype: "text", text })),
+        (_a = this.deps.postTimeoutMs) != null ? _a : POST_TIMEOUT_MS
+      );
+      if (result.status !== 200)
+        return "failed";
+      const json = result.json;
+      if (!json || typeof json !== "object" || typeof json.errcode !== "number")
+        return "failed";
+      if (json.errcode === 0)
+        return "ok";
+      return { code: json.errcode, message: typeof json.errmsg === "string" ? json.errmsg : "" };
+    } catch (_) {
+      return "failed";
+    }
+  }
+  warnOnce(kind, message) {
+    if (this.warned.has(kind))
+      return;
+    this.warned.add(kind);
+    this.deps.warn(message);
+  }
+  // ---------------------------------------------------------------- 存在这台电脑上的未发通知
+  persist() {
+    try {
+      this.deps.save(JSON.stringify({ v: 1, pending: [...this.pending.values()], outbox: this.outbox.slice(-MAX_STORED) }));
+    } catch (error) {
+      console.error("GenVoice: could not store pending notifications:", error);
+    }
+  }
+  restore() {
+    let data;
+    try {
+      const raw = this.deps.load();
+      if (raw === null || raw === "")
+        return;
+      data = JSON.parse(raw);
+    } catch (_) {
+      return;
+    }
+    if (!data || typeof data !== "object")
+      return;
+    const { pending, outbox } = data;
+    const now = this.deps.now();
+    const recent = (at) => typeof at === "number" && now - at < MAX_AGE_MS && at <= now + 6e4;
+    if (Array.isArray(pending)) {
+      for (const item of pending) {
+        if (!item || typeof item !== "object" || typeof item.path !== "string" || !isStringArray(item.added) || !recent(item.lastAt))
+          continue;
+        const statusFrom = typeof item.statusFrom === "string" || item.statusFrom === null ? item.statusFrom : void 0;
+        const statusTo = typeof item.statusTo === "string" ? item.statusTo : null;
+        this.pending.set(item.path, { path: item.path, added: item.added, statusFrom, statusTo, lastAt: item.lastAt });
+      }
+    }
+    if (Array.isArray(outbox)) {
+      for (const item of outbox) {
+        if (!item || typeof item !== "object" || typeof item.content !== "string" || !recent(item.at))
+          continue;
+        const tries = typeof item.tries === "number" && item.tries >= 0 ? item.tries : 0;
+        if (tries >= MAX_TRIES)
+          continue;
+        const stored = item.mentions;
+        const mentions = Array.isArray(stored) ? stored.filter((id) => typeof id === "string" && parseWecomId(id) !== null) : [];
+        this.outbox.push({ content: item.content, mentions, at: item.at, tries, nextAt: now });
+      }
+    }
+  }
+};
+
 // src/synchub.ts
 var CONFIG_FILE = ".synchub/client-config.json";
 var PERMISSIONS_FILE = ".synchub/permissions.json";
-var MAX_AGE_MS = 15e3;
+var MAX_AGE_MS2 = 15e3;
 var SyncHubContext = class {
   constructor(app) {
     this.app = app;
@@ -836,7 +1303,7 @@ var SyncHubContext = class {
   }
   // 重新读这两个文件；刚读过（15 秒内）就不读
   refresh(force = false) {
-    if (!force && Date.now() - this.loadedAt < MAX_AGE_MS)
+    if (!force && Date.now() - this.loadedAt < MAX_AGE_MS2)
       return Promise.resolve();
     if (this.loading === null) {
       this.loading = this.load().then(() => {
@@ -868,6 +1335,10 @@ var SyncHubContext = class {
 // main.ts
 var STATUS_FILE = "All/status.md";
 var STATUS_KEY = "status";
+var NOTIFY_STORE = "genvoice-notify";
+var NOTIFY_TICK_MS = 5e3;
+var KNOWN_NAMES_TTL_MS = 5e3;
+var QUIT_WAIT_MS = 3e3;
 var TextPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
@@ -881,8 +1352,9 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.archiving = /* @__PURE__ */ new Set();
     this.watchedDocuments = /* @__PURE__ */ new Set();
     this.statusMenu = null;
+    // 企微通知，说明见 ./src/notify.ts
+    this.knownCache = null;
   }
-  // 点 status 弹出来的那个菜单，和它属于哪一行
   async loadStatusOptions() {
     const statusFile = this.app.vault.getAbstractFileByPath(STATUS_FILE);
     if (!(statusFile instanceof import_obsidian6.TFile)) {
@@ -1188,6 +1660,89 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       this.archiving.delete(from);
     }
   }
+  // 功能：企微通知（本人指派了任务、改了任务状态时，往企微群里发一条消息）
+  //	- 判断和发送的规则在 ./src/notify.ts；这里只负责把 Obsidian 的事件和库里的两处设置接上去：
+  //	  设置笔记（默认 All/wecom.md）里的 key，协作者笔记里的 wecom 属性（企微账号）
+  // 通知是后加的功能：它出了错，不能连累日期、人名、归档这些原有的功能
+  notifyStep(step) {
+    try {
+      step();
+    } catch (error) {
+      console.error("GenVoice: notification step failed:", error);
+    }
+  }
+  // 协作者名单加自己。每次索引都要用，所以隔几秒才重新数一遍
+  known() {
+    const now = Date.now();
+    if (this.knownCache === null || now - this.knownCache.at >= KNOWN_NAMES_TTL_MS || now < this.knownCache.at) {
+      this.knownCache = { at: now, names: knownNames(this.app, this.settings) };
+    }
+    return this.knownCache.names;
+  }
+  people() {
+    var _a, _b;
+    const names = /* @__PURE__ */ new Set();
+    const wecom = /* @__PURE__ */ new Map();
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!file.path.startsWith(this.settings.peopleFolderPath))
+        continue;
+      const name = file.basename.toLowerCase();
+      names.add(name);
+      const id = parseWecomId((_b = (_a = this.app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter) == null ? void 0 : _b.wecom);
+      if (id !== null)
+        wecom.set(name, id);
+    }
+    return { names, wecom };
+  }
+  // 模板和设置笔记本身的改动不通知
+  skipNotify(path) {
+    return path.startsWith(this.settings.templateFolderPath) || path === this.settings.notifyConfigPath;
+  }
+  loadNotifyConfig() {
+    const file = this.app.vault.getAbstractFileByPath(this.settings.notifyConfigPath);
+    if (!(file instanceof import_obsidian6.TFile)) {
+      this.notifier.setConfig(null);
+      return;
+    }
+    const cache = this.app.metadataCache.getFileCache(file);
+    if (!cache) {
+      this.notifier.setConfig(null);
+      return;
+    }
+    this.notifier.setConfig(parseNotifyConfig(cache.frontmatter), true);
+  }
+  // 记下一篇笔记现在的 assignedTo 和 status（已经记过的不动）。Obsidian 还没索引到的笔记先不记
+  seedNotifier(file, known) {
+    const cache = this.app.metadataCache.getFileCache(file);
+    if (cache)
+      this.notifier.seed(file.path, pickFields(cache.frontmatter, known));
+  }
+  applyNotifySettings() {
+    this.knownCache = null;
+    this.notifier.setActor(this.settings.username);
+    this.notifier.setEnabled(this.settings.notifyEnabled);
+    this.loadNotifyConfig();
+  }
+  // 还没发出去的通知存在这台电脑上，不放进库里：放进库里会被同步出去，别的电脑就会替它再发一遍
+  loadNotifyState() {
+    try {
+      const app = this.app;
+      if (typeof app.loadLocalStorage === "function") {
+        const value = app.loadLocalStorage(NOTIFY_STORE);
+        return typeof value === "string" ? value : null;
+      }
+      return window.localStorage.getItem(`${NOTIFY_STORE}:${this.app.vault.getName()}`);
+    } catch (_) {
+      return null;
+    }
+  }
+  saveNotifyState(data) {
+    const app = this.app;
+    if (typeof app.saveLocalStorage === "function")
+      app.saveLocalStorage(NOTIFY_STORE, data);
+    else
+      window.localStorage.setItem(`${NOTIFY_STORE}:${this.app.vault.getName()}`, data);
+  }
   // 功能：创建文件时，自动插入template
   //	- openTemplateSuggestionModal 可在 ./src/assets.ts 找到
   async offerTemplate(file) {
@@ -1207,15 +1762,39 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.synchub = new SyncHubContext(this.app);
     await this.synchub.refresh(true);
     await this.loadStatusOptions();
+    this.notifier = new Notifier({
+      now: () => Date.now(),
+      post: async (url, body) => {
+        const response = await (0, import_obsidian6.requestUrl)({ url, method: "POST", contentType: "application/json", body, throw: false });
+        return { status: response.status, json: response.json };
+      },
+      load: () => this.loadNotifyState(),
+      save: (data) => this.saveNotifyState(data),
+      warn: (message) => {
+        new import_obsidian6.Notice(message, 1e4);
+      },
+      people: () => this.people()
+    });
+    this.applyNotifySettings();
     this.addSettingTab(new TextPluginSettingTab(this.app, this));
     this.watchInput(document);
     this.registerEvent(this.app.workspace.on("window-open", (_, win) => this.watchInput(win.document)));
     this.app.workspace.onLayoutReady(() => {
       void this.loadStatusOptions();
       this.app.workspace.iterateAllLeaves((leaf) => this.watchInput(leaf.view.containerEl.ownerDocument));
+      this.notifyStep(() => {
+        const known = this.known();
+        for (const file of this.app.vault.getMarkdownFiles())
+          this.seedNotifier(file, known);
+        this.loadNotifyConfig();
+      });
+      this.registerInterval(window.setInterval(() => {
+        this.notifier.tick().catch((error) => console.error("GenVoice: could not send notifications:", error));
+      }, NOTIFY_TICK_MS));
       this.registerEvent(this.app.vault.on("create", (file) => {
         if (!(file instanceof import_obsidian6.TFile) || file.extension !== "md")
           return;
+        this.notifyStep(() => this.notifier.noteCreated(file.path));
         window.setTimeout(() => void this.offerTemplate(file), 500);
       }));
     });
@@ -1231,15 +1810,47 @@ var TextPlugin = class extends import_obsidian6.Plugin {
         return;
       if (file.extension === "md") {
         const now = Date.now();
-        this.local.saved(file.path, now, now - file.stat.mtime, this.isActive(file));
+        const age = now - file.stat.mtime;
+        const local = this.local.saved(file.path, now, age, this.isActive(file));
+        this.notifyStep(() => this.notifier.saved(file.path, local && Math.abs(age) < FRESH_WRITE_MS && !this.skipNotify(file.path) && this.synchub.canWrite(file.path)));
       }
       if (file.path === STATUS_FILE)
         void this.loadStatusOptions();
     }));
-    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.local.renamed(oldPath, file.path)));
-    this.registerEvent(this.app.vault.on("delete", (file) => this.local.removed(file.path)));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      this.local.renamed(oldPath, file.path);
+      this.notifyStep(() => {
+        this.notifier.renamed(oldPath, file.path);
+        this.knownCache = null;
+        if (oldPath === this.settings.notifyConfigPath || file.path === this.settings.notifyConfigPath)
+          this.loadNotifyConfig();
+      });
+    }));
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      this.local.removed(file.path);
+      this.notifyStep(() => {
+        this.notifier.removed(file.path);
+        this.knownCache = null;
+        if (file.path === this.settings.notifyConfigPath)
+          this.loadNotifyConfig();
+      });
+    }));
+    this.registerEvent(this.app.workspace.on("file-open", (file) => {
+      if (file instanceof import_obsidian6.TFile && file.extension === "md")
+        this.notifyStep(() => this.seedNotifier(file, this.known()));
+    }));
+    this.registerEvent(this.app.workspace.on("quit", (tasks) => tasks.add(() => Promise.race([
+      this.notifier.flush().catch(() => void 0),
+      new Promise((resolve) => window.setTimeout(resolve, QUIT_WAIT_MS))
+    ]))));
     this.registerEvent(this.app.metadataCache.on("changed", async (file, data, cache) => {
       var _a;
+      this.notifyStep(() => {
+        const known = this.known();
+        this.notifier.indexed(file.path, pickFields(cache.frontmatter, known), known);
+        if (file.path === this.settings.notifyConfigPath)
+          this.loadNotifyConfig();
+      });
       if (!this.local.indexed(file.path, Date.now()))
         return;
       if (file.path.startsWith(this.settings.templateFolderPath))
@@ -1310,6 +1921,14 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       }
     });
     this.addCommand({
+      id: "send-wecom-test",
+      name: "Send a WeCom test notification",
+      callback: () => void this.notifier.sendTest().then(
+        (result) => new import_obsidian6.Notice(result, 1e4),
+        (error) => console.error("GenVoice: test notification failed:", error)
+      )
+    });
+    this.addCommand({
       id: "validate-people-in-folder",
       name: "Validate People in Folder",
       checkCallback: (checking) => {
@@ -1338,5 +1957,6 @@ var TextPlugin = class extends import_obsidian6.Plugin {
   }
   async saveSettings() {
     await this.saveData(this.settings);
+    this.applyNotifySettings();
   }
 };

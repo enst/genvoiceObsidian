@@ -14,6 +14,8 @@ export interface TextPluginSettings {
     dataviewHeaderLine: string;
     templateDetectionStr: string; // 用来检测当前文档是不是指定的 template
     peopleStr: string; // 代表文档相关人员的字符
+	notifyEnabled: boolean; // 这台电脑发不发企微通知
+	notifyConfigPath: string; // 企微通知的设置笔记（里面有群消息推送的 key）
 }
 
 // 默认设置
@@ -29,6 +31,8 @@ export const DEFAULT_SETTINGS: Partial<TextPluginSettings> = {
     dataviewHeaderLine: "---",
     templateDetectionStr: "type: task",
     peopleStr: "people:",
+	notifyEnabled: true,
+	notifyConfigPath: "All/wecom.md",
 };
 
 // 搭建设置 interface
@@ -138,6 +142,35 @@ export class TextPluginSettingTab extends PluginSettingTab {
                         this.plugin.settings.topLevelLine = DEFAULT_SETTINGS.topLevelLine!;
                     } else {
                         this.plugin.settings.topLevelLine = input;
+                    }
+                    await this.plugin.saveSettings();
+                })
+            )
+
+        containerEl.createEl('h1', { text: 'WeCom Notifications'});
+
+        new Setting(containerEl)
+            .setName('Send notifications from this computer')
+            .setDesc('When you assign a task or change its status, a message goes to the WeCom group set up in the settings note. Notes changed by other people never send anything from here.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.notifyEnabled)
+                .onChange(async (value) => {
+                    this.plugin.settings.notifyEnabled = value;
+                    await this.plugin.saveSettings();
+                })
+            )
+
+        new Setting(containerEl)
+            .setName('Settings note')
+            .setDesc('The shared note whose properties hold the WeCom key (wecomKey) and what to notify about.')
+            .addText(text => text
+                .setPlaceholder('default: All/wecom.md')
+                .setValue(this.plugin.settings.notifyConfigPath)
+                .onChange(async (input) => {
+                    if (input.trim().localeCompare('') == 0) {
+                        this.plugin.settings.notifyConfigPath = DEFAULT_SETTINGS.notifyConfigPath!;
+                    } else {
+                        this.plugin.settings.notifyConfigPath = input.trim();
                     }
                     await this.plugin.saveSettings();
                 })

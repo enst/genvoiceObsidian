@@ -16,6 +16,14 @@ export class Notice {
 	}
 }
 
+// 插件发出去的网络请求，和 “网络” 怎么回答（默认：企微说收到了）。回答函数抛错就是断网
+export const requests = [];
+export const network = { respond: () => ({ status: 200, json: { errcode: 0, errmsg: 'ok' } }) };
+export function requestUrl(request) {
+	requests.push(request);
+	return Promise.resolve().then(() => network.respond(request));
+}
+
 export class TAbstractFile {
 	constructor(path) {
 		this.path = path;
@@ -141,6 +149,9 @@ export class Plugin {
 		return command;
 	}
 	addSettingTab() { }
+	registerInterval(id) {
+		return id;
+	}
 	async loadData() {
 		return this.stored;
 	}
@@ -299,6 +310,8 @@ export class World {
 		this.renames = [];
 		this.queue = [];
 		this.timers = [];
+		this.intervals = []; // window.setInterval 登记的回调，由 tick() 触发
+		this.storage = new Map(); // 这台电脑上的本机存储（不在库里，不会被同步）
 		this.plugin = null;
 		this.tabEl = new FakeNode('workspace-leaf-content'); // 当前笔记所在的标签页
 		this.sidebarEl = new FakeNode('workspace-leaf-content'); // 侧栏的 “文件属性”，显示的也是当前笔记
@@ -313,8 +326,14 @@ export class World {
 			return found;
 		};
 		this.app = {
+			loadLocalStorage: (key) => this.storage.get(key) ?? null,
+			saveLocalStorage: (key, value) => {
+				if (value === null || value === undefined) this.storage.delete(key);
+				else this.storage.set(key, value);
+			},
 			vault: {
 				on: (name, callback) => this.vaultEvents.on(name, callback),
+				getName: () => 'test-vault',
 				getAbstractFileByPath: (path) => this.entries.get(path)?.file ?? (this.folders.has(path) ? new TFolder(path) : null),
 				getMarkdownFiles: () => [...this.entries.values()].map((e) => e.file).filter((f) => f.extension === 'md'),
 				read: async (file) => entry(file).text,
@@ -389,11 +408,42 @@ export class World {
 		this.realNow = Date.now;
 		Date.now = () => this.now;
 		globalThis.document = { fake: 'document' };
-		globalThis.window = { setTimeout: (fn) => this.timers.push(fn) };
+		globalThis.window = { setTimeout: (fn) => this.timers.push(fn), setInterval: (fn) => this.intervals.push(fn) };
 		this.plugin = new PluginClass(this.app, { id: 'obsidian-genvoice-plugin' });
 		this.plugin.stored = settings;
 		await this.plugin.onload();
 		return this.plugin;
+	}
+
+	// 退出 Obsidian 再打开：插件是新的一份，库和这台电脑上的本机存储还在
+	async restart(PluginClass, settings = this.plugin.stored) {
+		this.vaultEvents = new Emitter();
+		this.cacheEvents = new Emitter();
+		this.workspaceEvents = new Emitter();
+		this.queue = [];
+		this.timers = [];
+		this.intervals = [];
+		this.active = null;
+		this.editor = null;
+		this.plugin = new PluginClass(this.app, { id: 'obsidian-genvoice-plugin' });
+		this.plugin.stored = settings;
+		await this.plugin.onload();
+		return this.plugin;
+	}
+
+	// 过了 ms 毫秒：定时器（window.setInterval）各跑一次
+	async tick(ms) {
+		this.now += ms;
+		for (const fn of [...this.intervals]) await fn();
+		await this.settle();
+	}
+
+	// 退出 Obsidian：插件登记的收尾工作做完才真的退出
+	async quit() {
+		const jobs = [];
+		this.workspaceEvents.emitSync('quit', { add: (job) => jobs.push(job), addPromise: (promise) => jobs.push(() => promise) });
+		for (const job of jobs) await job();
+		await this.settle();
 	}
 
 	stop() {

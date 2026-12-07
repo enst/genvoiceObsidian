@@ -1,14 +1,19 @@
-import { Editor, Menu, Notice, Plugin, TFile, moment } from 'obsidian';
+import { Editor, Menu, Notice, Plugin, TFile, moment, requestUrl } from 'obsidian';
 import { TextPluginSettingTab, TextPluginSettings, DEFAULT_SETTINGS } from './src/settings';
 import { knownNames, openPeopleSuggestionModal, openStatusSuggestionModal, openTemplateSuggestionModal, updateLastEditDate } from './src/assets'
 import { generateAutoText } from './src/autotext'
 import { editNote, validatePeople, validatePeopleInFolder } from './src/validate';
 import { assignInText, setStatusInText } from './src/people';
-import { LocalEdits, archiveTarget, isArchived, numbered, parseOptions, sameText, touchLastEditDate } from './src/logic';
+import { FRESH_WRITE_MS, LocalEdits, archiveTarget, isArchived, numbered, parseOptions, sameText, touchLastEditDate } from './src/logic';
+import { Notifier, People, parseNotifyConfig, parseWecomId, pickFields } from './src/notify';
 import { SyncHubContext } from './src/synchub';
 
 const STATUS_FILE = 'All/status.md'; // 状态词表：一行一个，顺序就是菜单里的顺序
 const STATUS_KEY = 'status';
+const NOTIFY_STORE = 'genvoice-notify'; // 这台电脑上还没发出去的企微通知存在哪个键下
+const NOTIFY_TICK_MS = 5_000;
+const KNOWN_NAMES_TTL_MS = 5_000;
+const QUIT_WAIT_MS = 3_000; // 退出 Obsidian 时最多为发通知等这么久；没发完的已经存下，下次打开再发
 
 export default class TextPlugin extends Plugin {
 	settings: TextPluginSettings;
@@ -20,6 +25,8 @@ export default class TextPlugin extends Plugin {
 	private archiving = new Set<string>();
 	private watchedDocuments = new Set<Document>();
 	private statusMenu: { menu: Menu; row: Element } | null = null; // 点 status 弹出来的那个菜单，和它属于哪一行
+	notifier: Notifier; // 企微通知，说明见 ./src/notify.ts
+	private knownCache: { at: number; names: Set<string> } | null = null;
 
 	private async loadStatusOptions() {
 		const statusFile = this.app.vault.getAbstractFileByPath(STATUS_FILE);
@@ -319,6 +326,93 @@ export default class TextPlugin extends Plugin {
 		}
 	}
 
+	// 功能：企微通知（本人指派了任务、改了任务状态时，往企微群里发一条消息）
+	//	- 判断和发送的规则在 ./src/notify.ts；这里只负责把 Obsidian 的事件和库里的两处设置接上去：
+	//	  设置笔记（默认 All/wecom.md）里的 key，协作者笔记里的 wecom 属性（企微账号）
+
+	// 通知是后加的功能：它出了错，不能连累日期、人名、归档这些原有的功能
+	private notifyStep(step: () => void) {
+		try {
+			step();
+		} catch (error) {
+			console.error('GenVoice: notification step failed:', error);
+		}
+	}
+
+	// 协作者名单加自己。每次索引都要用，所以隔几秒才重新数一遍
+	private known(): Set<string> {
+		const now = Date.now();
+		if (this.knownCache === null || now - this.knownCache.at >= KNOWN_NAMES_TTL_MS || now < this.knownCache.at) {
+			this.knownCache = { at: now, names: knownNames(this.app, this.settings) };
+		}
+		return this.knownCache.names;
+	}
+
+	private people(): People {
+		const names = new Set<string>();
+		const wecom = new Map<string, string>();
+		for (const file of this.app.vault.getMarkdownFiles()) {
+			if (!file.path.startsWith(this.settings.peopleFolderPath)) continue;
+			const name = file.basename.toLowerCase();
+			names.add(name);
+			const id = parseWecomId(this.app.metadataCache.getFileCache(file)?.frontmatter?.wecom);
+			if (id !== null) wecom.set(name, id);
+		}
+		return { names, wecom };
+	}
+
+	// 模板和设置笔记本身的改动不通知
+	private skipNotify(path: string): boolean {
+		return path.startsWith(this.settings.templateFolderPath) || path === this.settings.notifyConfigPath;
+	}
+
+	private loadNotifyConfig() {
+		const file = this.app.vault.getAbstractFileByPath(this.settings.notifyConfigPath);
+		if (!(file instanceof TFile)) {
+			this.notifier.setConfig(null);
+			return;
+		}
+		const cache = this.app.metadataCache.getFileCache(file);
+		if (!cache) {
+			this.notifier.setConfig(null); // Obsidian 还没索引到它：索引完会再来一次
+			return;
+		}
+		this.notifier.setConfig(parseNotifyConfig(cache.frontmatter), true);
+	}
+
+	// 记下一篇笔记现在的 assignedTo 和 status（已经记过的不动）。Obsidian 还没索引到的笔记先不记
+	private seedNotifier(file: TFile, known: ReadonlySet<string>) {
+		const cache = this.app.metadataCache.getFileCache(file);
+		if (cache) this.notifier.seed(file.path, pickFields(cache.frontmatter, known));
+	}
+
+	applyNotifySettings() {
+		this.knownCache = null;
+		this.notifier.setActor(this.settings.username);
+		this.notifier.setEnabled(this.settings.notifyEnabled);
+		this.loadNotifyConfig();
+	}
+
+	// 还没发出去的通知存在这台电脑上，不放进库里：放进库里会被同步出去，别的电脑就会替它再发一遍
+	private loadNotifyState(): string | null {
+		try {
+			const app = this.app as unknown as { loadLocalStorage?: (key: string) => unknown };
+			if (typeof app.loadLocalStorage === 'function') {
+				const value = app.loadLocalStorage(NOTIFY_STORE);
+				return typeof value === 'string' ? value : null;
+			}
+			return window.localStorage.getItem(`${NOTIFY_STORE}:${this.app.vault.getName()}`);
+		} catch (_) {
+			return null;
+		}
+	}
+
+	private saveNotifyState(data: string) {
+		const app = this.app as unknown as { saveLocalStorage?: (key: string, value: unknown) => void };
+		if (typeof app.saveLocalStorage === 'function') app.saveLocalStorage(NOTIFY_STORE, data);
+		else window.localStorage.setItem(`${NOTIFY_STORE}:${this.app.vault.getName()}`, data);
+	}
+
 	// 功能：创建文件时，自动插入template
 	//	- openTemplateSuggestionModal 可在 ./src/assets.ts 找到
 
@@ -343,6 +437,18 @@ export default class TextPlugin extends Plugin {
 		this.synchub = new SyncHubContext(this.app);
 		await this.synchub.refresh(true);
 		await this.loadStatusOptions();
+		this.notifier = new Notifier({
+			now: () => Date.now(),
+			post: async (url, body) => {
+				const response = await requestUrl({ url, method: 'POST', contentType: 'application/json', body, throw: false });
+				return { status: response.status, json: response.json };
+			},
+			load: () => this.loadNotifyState(),
+			save: (data) => this.saveNotifyState(data),
+			warn: (message) => { new Notice(message, 10000); },
+			people: () => this.people(),
+		});
+		this.applyNotifySettings();
 		this.addSettingTab(new TextPluginSettingTab(this.app, this));
 
 		this.watchInput(document);
@@ -352,9 +458,20 @@ export default class TextPlugin extends Plugin {
 			void this.loadStatusOptions();
 			this.app.workspace.iterateAllLeaves((leaf) => this.watchInput(leaf.view.containerEl.ownerDocument));
 
+			// 企微通知：记下每篇笔记现在的 assignedTo 和 status，之后才知道哪一次保存改了它们
+			this.notifyStep(() => {
+				const known = this.known();
+				for (const file of this.app.vault.getMarkdownFiles()) this.seedNotifier(file, known);
+				this.loadNotifyConfig();
+			});
+			this.registerInterval(window.setInterval(() => {
+				this.notifier.tick().catch((error) => console.error('GenVoice: could not send notifications:', error));
+			}, NOTIFY_TICK_MS));
+
 			// obsidian 启动时，库里已有的每个文件都会触发一次 create，所以等布局就绪后再监听
 			this.registerEvent(this.app.vault.on('create', (file) => { // 创建文档时触发
 				if (!(file instanceof TFile) || file.extension !== 'md') return;
+				this.notifyStep(() => this.notifier.noteCreated(file.path));
 				window.setTimeout(() => void this.offerTemplate(file), 500);
 			}));
 		});
@@ -370,13 +487,43 @@ export default class TextPlugin extends Plugin {
 			if (file.extension === 'md') {
 				// 这次保存是不是本机做的，记下来，留给下面的 changed 用
 				const now = Date.now();
-				this.local.saved(file.path, now, now - file.stat.mtime, this.isActive(file));
+				const age = now - file.stat.mtime;
+				const local = this.local.saved(file.path, now, age, this.isActive(file));
+				// 通知只认这台电脑刚刚写下的那一次保存：别人的改动落在一篇本人正在改的笔记上时，不能算成本人改的。
+				// 只读的笔记也不通知：在 SyncHub 里，对它的改动会被退回
+				this.notifyStep(() => this.notifier.saved(file.path, local && Math.abs(age) < FRESH_WRITE_MS
+					&& !this.skipNotify(file.path) && this.synchub.canWrite(file.path)));
 			}
 			if (file.path === STATUS_FILE) void this.loadStatusOptions();
 		}));
 
-		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.local.renamed(oldPath, file.path)));
-		this.registerEvent(this.app.vault.on('delete', (file) => this.local.removed(file.path)));
+		this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+			this.local.renamed(oldPath, file.path);
+			this.notifyStep(() => {
+				this.notifier.renamed(oldPath, file.path);
+				this.knownCache = null;
+				if (oldPath === this.settings.notifyConfigPath || file.path === this.settings.notifyConfigPath) this.loadNotifyConfig();
+			});
+		}));
+		this.registerEvent(this.app.vault.on('delete', (file) => {
+			this.local.removed(file.path);
+			this.notifyStep(() => {
+				this.notifier.removed(file.path);
+				this.knownCache = null;
+				if (file.path === this.settings.notifyConfigPath) this.loadNotifyConfig();
+			});
+		}));
+
+		// 打开一篇笔记时补记它现在的内容（启动时 Obsidian 还没索引到的那些）
+		this.registerEvent(this.app.workspace.on('file-open', (file) => {
+			if (file instanceof TFile && file.extension === 'md') this.notifyStep(() => this.seedNotifier(file, this.known()));
+		}));
+
+		// 退出 Obsidian 之前，把还在等的通知发掉
+		this.registerEvent(this.app.workspace.on('quit', (tasks) => tasks.add(() => Promise.race([
+			this.notifier.flush().catch(() => undefined),
+			new Promise((resolve) => window.setTimeout(resolve, QUIT_WAIT_MS)),
+		]))));
 
 		// 功能： 监听metadataCache改变
 		//	- 只处理本机刚保存的笔记。别人的改动同步过来时，对方电脑上的插件已经处理过了
@@ -384,6 +531,12 @@ export default class TextPlugin extends Plugin {
 		//	- cache.frontmatter?.status === 'archived' 时归档
 
 		this.registerEvent(this.app.metadataCache.on("changed", async (file, data, cache) => { // metadataCache有改动时触发
+			// 企微通知要看每一次索引：别人的改动也要记下来，下次才知道本人改了什么
+			this.notifyStep(() => {
+				const known = this.known();
+				this.notifier.indexed(file.path, pickFields(cache.frontmatter, known), known);
+				if (file.path === this.settings.notifyConfigPath) this.loadNotifyConfig();
+			});
 			if (!this.local.indexed(file.path, Date.now())) return;
 			if (file.path.startsWith(this.settings.templateFolderPath)) return; // 不动 template
 			if (await this.tidyPeople(file)) return; // 刚改了这篇笔记：它保存后会再来一次，到那时再看要不要归档
@@ -461,6 +614,15 @@ export default class TextPlugin extends Plugin {
 			}
 		});
 
+		// 添加命令：往企微群里发一条测试消息，用来确认设置笔记里的 key 是对的
+		this.addCommand({
+			id: 'send-wecom-test',
+			name: 'Send a WeCom test notification',
+			callback: () => void this.notifier.sendTest().then(
+				(result) => new Notice(result, 10000),
+				(error) => console.error('GenVoice: test notification failed:', error)),
+		});
+
 		// 添加命令：验证当前文件夹下的所有.md文件的people和assignedTo字段
 		this.addCommand({
 			id: 'validate-people-in-folder',
@@ -491,5 +653,6 @@ export default class TextPlugin extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings);
+		this.applyNotifySettings();
 	}
 }
