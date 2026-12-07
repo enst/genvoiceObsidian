@@ -1,8 +1,14 @@
-/*
+/* 选人窗口（属性面板里点 people / assignedTo）：名字在左，勾在右 */
 
-This CSS file will be included with your plugin, and
-available in the app when your plugin is enabled.
+.genvoice-person {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	gap: 1em;
+}
 
-If your plugin does not need CSS, delete this file.
-
-*/
+.genvoice-person-mark {
+	color: var(--text-accent);
+	font-size: var(--font-ui-small);
+	white-space: nowrap;
+}

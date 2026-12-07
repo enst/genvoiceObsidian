@@ -1,15 +1,17 @@
 import { Editor, Menu, Notice, Plugin, TFile, moment, requestUrl } from 'obsidian';
 import { TextPluginSettingTab, TextPluginSettings, DEFAULT_SETTINGS } from './src/settings';
-import { knownNames, openPeopleSuggestionModal, openStatusSuggestionModal, openTemplateSuggestionModal, updateLastEditDate } from './src/assets'
+import { collaboratorNames, knownNames, openPeopleSuggestionModal, openStatusSuggestionModal, openTemplateSuggestionModal, updateLastEditDate } from './src/assets'
 import { generateAutoText } from './src/autotext'
 import { editNote, validatePeople, validatePeopleInFolder } from './src/validate';
-import { assignInText, setStatusInText } from './src/people';
+import { addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setStatusInText, unassignInText } from './src/people';
+import { PeoplePickerModal, PickerState } from './src/modals';
 import { FRESH_WRITE_MS, LocalEdits, archiveTarget, isArchived, numbered, parseOptions, sameText, touchLastEditDate } from './src/logic';
 import { Notifier, People, parseNotifyConfig, parseWecomId, pickFields } from './src/notify';
 import { SyncHubContext } from './src/synchub';
 
 const STATUS_FILE = 'All/status.md'; // 状态词表：一行一个，顺序就是菜单里的顺序
 const STATUS_KEY = 'status';
+type PeopleField = 'people' | 'assignedTo'; // 属性面板里可以点开选人的两个属性
 const NOTIFY_STORE = 'genvoice-notify'; // 这台电脑上还没发出去的企微通知存在哪个键下
 const NOTIFY_TICK_MS = 5_000;
 const KNOWN_NAMES_TTL_MS = 5_000;
@@ -25,6 +27,7 @@ export default class TextPlugin extends Plugin {
 	private archiving = new Set<string>();
 	private watchedDocuments = new Set<Document>();
 	private statusMenu: { menu: Menu; row: Element } | null = null; // 点 status 弹出来的那个菜单，和它属于哪一行
+	private pickerOpen = false; // 选人窗口开着
 	notifier: Notifier; // 企微通知，说明见 ./src/notify.ts
 	private knownCache: { at: number; names: Set<string> } | null = null;
 
@@ -54,18 +57,31 @@ export default class TextPlugin extends Plugin {
 
 		// 属性面板里点 status：弹出状态词表，见 statusClick()
 		// mousedown 也要拦住，否则输入框会先获得焦点，Obsidian 自己的输入建议就弹出来了
+		// 属性面板里点 people、assignedTo：弹出选人窗口，见 peopleClick()
 		this.registerDomEvent(doc, 'mousedown', (evt) => {
-			if (this.statusClick(evt) === null) return;
+			if (!this.strayDoubleClick(evt) && this.statusClick(evt) === null && this.peopleClick(evt) === null) return;
 			evt.preventDefault();
 			evt.stopPropagation();
 		}, { capture: true });
 		this.registerDomEvent(doc, 'click', (evt) => {
+			if (this.strayDoubleClick(evt)) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				return;
+			}
 			const hit = this.statusClick(evt);
-			if (hit === null) return;
+			if (hit !== null) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				if (evt.detail > 1) return; // 双击的第二下：菜单在第一下已经弹出来了，不要又收起
+				this.toggleStatusMenu(hit.file, hit.row, evt);
+				return;
+			}
+			const person = this.peopleClick(evt);
+			if (person === null) return;
 			evt.preventDefault();
 			evt.stopPropagation();
-			if (evt.detail > 1) return; // 双击的第二下：菜单在第一下已经弹出来了，不要又收起
-			this.toggleStatusMenu(hit.file, hit.row, evt);
+			void this.openPeoplePicker(person.file, person.field); // 窗口已经开着时（双击的第二下）它什么都不做
 		}, { capture: true });
 	}
 
@@ -85,8 +101,118 @@ export default class TextPlugin extends Plugin {
 		if (!value || !row || row.getAttribute('data-property-key') !== STATUS_KEY) return null;
 		if (value.querySelector('.metadata-input-longtext') === null) return null;
 		const file = this.noteOfElement(row);
-		if (file === null || !this.synchub.canWrite(file.path)) return null;
+		if (file === null || !this.synchub.canWrite(file.path) || !this.hasProperty(file, STATUS_KEY)) return null;
 		return { file, row };
+	}
+
+	// 这篇笔记的属性区里有没有这个属性，大小写也要一样。
+	// Obsidian 把属性名转成小写放在页面上，所以页面上的 status 也可能是笔记里的 Status：
+	// 那是另一个属性，插件改不了它（它只认 status），就不要拦这次点击。
+
+	private hasProperty(file: TFile, key: string): boolean {
+		const frontmatter = this.app.metadataCache.getFileCache(file)?.frontmatter;
+		return frontmatter !== undefined && frontmatter !== null && Object.prototype.hasOwnProperty.call(frontmatter, key);
+	}
+
+	// 功能：点属性面板里 people 或 assignedTo 的值，从协作者名单里选人（实时预览、阅读视图、侧栏的文件属性都一样）
+	//	- 返回这次点击要改的笔记和属性；不归这个功能管的点击返回 null，Obsidian 照常处理
+	//	- 点已有的名字、点名字上的 ×，不拦：Obsidian 自己会选中或删掉它
+	//	- 按住 Alt / Ctrl / ⌘ / Shift 再点，或者用键盘进到输入框，仍然可以手动输入
+	//	- 没有协作者名单、只读的笔记、属性既不是列表也不是文本时不拦
+	//	- Obsidian 把属性名转成小写放在页面上（assignedTo 是 assignedto），所以先不分大小写地认出这一行，
+	//	  再用 hasProperty() 确认笔记里的属性名确实是 people / assignedTo
+
+	private peopleClick(evt: MouseEvent): { file: TFile; field: PeopleField } | null {
+		if (evt.button !== 0 || evt.altKey || evt.ctrlKey || evt.metaKey || evt.shiftKey) return null;
+		const target = evt.target as Element | null;
+		if (!target || typeof target.closest !== 'function') return null;
+		const value = target.closest('.metadata-property-value');
+		const row = value?.closest('.metadata-property');
+		if (!value || !row) return null;
+		const key = (row.getAttribute('data-property-key') ?? '').toLowerCase();
+		const field: PeopleField | null = key === 'people' ? 'people' : key === 'assignedto' ? 'assignedTo' : null;
+		if (field === null) return null;
+		if (value.querySelector('.multi-select-container') === null && value.querySelector('.metadata-input-longtext') === null) return null;
+		if (target.closest('.multi-select-pill') !== null) return null;
+		const file = this.noteOfElement(row);
+		if (file === null || !this.synchub.canWrite(file.path) || !this.hasProperty(file, field)) return null;
+		if (collaboratorNames(this.app, this.settings).length === 0) return null;
+		return { file, field };
+	}
+
+	// 选人窗口开着时，双击的第二下不算数：
+	//	- 双击属性的值：第一下弹出窗口，第二下落在窗口的背景上，Obsidian 会当成 “点窗口外面” 把它关掉
+	//	- 双击窗口里的一个名字：会加进去又拿掉
+	// 实测（Obsidian 1.15.1）第一种情况窗口一闪就没了。
+
+	private strayDoubleClick(evt: MouseEvent): boolean {
+		return this.pickerOpen && evt.detail > 1;
+	}
+
+	// 这篇笔记的这个属性里现在有谁，以及选人窗口里该列出哪些名字。笔记不在了返回 null
+
+	private async pickerState(file: TFile, field: PeopleField): Promise<PickerState | null> {
+		if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof TFile)) return null;
+		const now = membersInText(await this.app.vault.read(file), knownNames(this.app, this.settings));
+		const members = field === 'people' ? now.people : now.assignedTo;
+		return {
+			entries: pickerEntries(collaboratorNames(this.app, this.settings), members),
+			members: new Set(members),
+			// people 里还被指派着的人拿不掉：要先取消指派
+			locked: new Set(field === 'people' ? now.assignedTo : []),
+		};
+	}
+
+	private async openPeoplePicker(file: TFile, field: PeopleField) {
+		if (this.pickerOpen) return;
+		this.pickerOpen = true;
+		try {
+			const initial = await this.pickerState(file, field);
+			if (initial === null) {
+				this.pickerOpen = false;
+				return;
+			}
+			const modal = new PeoplePickerModal(this.app,
+				field === 'people' ? 'Add or remove people for this note…' : 'Assign this task to… (pick someone again to unassign)',
+				initial,
+				() => this.pickerState(file, field),
+				(entry, isMember) => this.togglePerson(file, field, entry.name, isMember),
+				() => { this.pickerOpen = false; });
+			modal.open();
+		} catch (error) {
+			this.pickerOpen = false;
+			console.error('GenVoice: could not open the people picker:', error);
+		}
+	}
+
+	// 选人窗口里选了一个名字：不在名单里就加进去，在就拿掉
+	//	- 加进 assignedTo 和右键菜单的 Assign Task To 是同一个改写：他也会在 people 里
+	//	- 只改这一个属性（加进 assignedTo 时还有 people），最近更改日期换成今天
+
+	private async togglePerson(file: TFile, field: PeopleField, name: string, isMember: boolean) {
+		if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof TFile)) return;
+		if (!(await this.canEdit(file))) return;
+
+		const known = knownNames(this.app, this.settings);
+		const change = field === 'assignedTo'
+			? (isMember ? unassignInText : assignInText)
+			: (isMember ? removePersonInText : addPersonInText);
+		const problem = change(await this.app.vault.read(file), name, known).problem;
+		if (problem === 'no-properties') {
+			new Notice('No properties found in current file');
+			return;
+		}
+		if (problem === 'unreadable') {
+			new Notice(`Could not update ${field} automatically. Please edit the properties by hand.`);
+			return;
+		}
+		if (problem === 'assigned') {
+			new Notice(`${name} is assigned to this task. Unassign them first (click assignedTo).`, 8000);
+			return;
+		}
+		await editNote(this.app, file,
+			this.withLastEditDate((text) => change(text, name, known).text),
+			() => this.local.mark(file.path, Date.now()));
 	}
 
 	// 页面上的一个元素属于哪篇笔记（它所在的标签页或侧栏视图显示的那一篇）

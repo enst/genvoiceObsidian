@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { assignInText, setStatusInText, tidyPeopleText } from './.build/people.mjs';
+import {
+	addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setStatusInText, tidyPeopleText, unassignInText,
+} from './.build/people.mjs';
 
 const known = new Set(['mark', 'wang', 'anna']);
 
@@ -112,5 +114,119 @@ describe('setStatusInText：Set Task Status', () => {
 	it('属性区里没有 status：null（以前会改掉正文里第一行以 status: 开头的内容）', () => {
 		assert.equal(setStatusInText('---\ntype: task\n---\nstatus: body line\n', 'closed'), null);
 		assert.equal(setStatusInText('status: body line\n', 'closed'), null);
+	});
+});
+
+// 属性面板里点 people / assignedTo 选人时用到的改写
+
+describe('unassignInText：从 assignedTo 里拿掉一个人', () => {
+	const note = '---\ntype: task\npeople:\n  - mark\n  - wang\nassignedTo:\n  - mark\n  - wang\n# keep\ndueDate:\n---\nbody\n';
+
+	it('只动 assignedTo；people 里还留着他', () => {
+		assert.deepEqual(unassignInText(note, 'wang', known),
+			{ text: '---\ntype: task\npeople:\n  - mark\n  - wang\nassignedTo:\n  - mark\n# keep\ndueDate:\n---\nbody\n' });
+		assert.deepEqual(unassignInText(note, 'Wang', known).text, unassignInText(note, 'wang', known).text, 'the name is matched whatever its case');
+	});
+
+	it('拿掉最后一个人：写成空列表', () => {
+		assert.deepEqual(unassignInText('---\nassignedTo:\n  - wang\n---\n', 'wang', known), { text: '---\nassignedTo: []\n---\n' });
+	});
+
+	it('本来就不在里面、没有这个字段：原文不变（不顺手整理别的）', () => {
+		const messy = '---\npeople: Mark\nassignedTo: Mark\n---\n';
+		assert.deepEqual(unassignInText(messy, 'wang', known), { text: messy });
+		assert.deepEqual(unassignInText('---\ntype: task\n---\n', 'wang', known), { text: '---\ntype: task\n---\n' });
+	});
+
+	it('随手写的名单也能拿：剩下的整理成一行一个', () => {
+		assert.deepEqual(unassignInText('---\nassignedTo: Mark, Wang\n---\n', 'mark', known), { text: '---\nassignedTo:\n  - wang\n---\n' });
+	});
+
+	it('没有属性区、写法读不懂：不改，并说明原因', () => {
+		assert.deepEqual(unassignInText('# Title\n', 'wang', known), { text: '# Title\n', problem: 'no-properties' });
+		const odd = '---\nassignedTo:\n  - name: wang\n---\n';
+		assert.deepEqual(unassignInText(odd, 'wang', known), { text: odd, problem: 'unreadable' });
+	});
+});
+
+describe('addPersonInText：往 people 里加一个人', () => {
+	it('只动 people', () => {
+		assert.deepEqual(addPersonInText('---\npeople:\n  - mark\nassignedTo:\n  - mark\nstatus: open\n---\nbody\n', 'anna', known),
+			{ text: '---\npeople:\n  - mark\n  - anna\nassignedTo:\n  - mark\nstatus: open\n---\nbody\n' });
+	});
+
+	it('已经在里面：不变', () => {
+		const text = '---\npeople:\n  - mark\n  - anna\n---\n';
+		assert.deepEqual(addPersonInText(text, 'Anna', known), { text });
+	});
+
+	it('空的 people、没有 people 字段：都能加', () => {
+		assert.deepEqual(addPersonInText('---\npeople: \nassignedTo:\n---\n', 'anna', known), { text: '---\npeople:\n  - anna\nassignedTo:\n---\n' });
+		assert.deepEqual(addPersonInText('---\ntype: task\n---\n', 'anna', known), { text: '---\ntype: task\npeople:\n  - anna\n---\n' });
+	});
+
+	it('随手写的名单：顺手整理好，被指派的人也补进来', () => {
+		assert.deepEqual(addPersonInText('---\npeople: Mark\nassignedTo:\n  - wang\n---\n', 'anna', known),
+			{ text: '---\npeople:\n  - mark\n  - anna\n  - wang\nassignedTo:\n  - wang\n---\n' });
+	});
+
+	it('没有属性区、写法读不懂：不改，并说明原因', () => {
+		assert.deepEqual(addPersonInText('# Title\n', 'anna', known), { text: '# Title\n', problem: 'no-properties' });
+		const odd = '---\npeople:\n  - name: mark\n---\n';
+		assert.deepEqual(addPersonInText(odd, 'anna', known), { text: odd, problem: 'unreadable' });
+	});
+});
+
+describe('removePersonInText：从 people 里拿掉一个人', () => {
+	const note = '---\npeople:\n  - mark\n  - wang\n  - anna\nassignedTo:\n  - wang\n---\nbody\n';
+
+	it('只动 people', () => {
+		assert.deepEqual(removePersonInText(note, 'anna', known), { text: '---\npeople:\n  - mark\n  - wang\nassignedTo:\n  - wang\n---\nbody\n' });
+	});
+
+	it('他还被指派着：不拿，并说明原因（拿掉了也会被整理回来）', () => {
+		assert.deepEqual(removePersonInText(note, 'wang', known), { text: note, problem: 'assigned' });
+		assert.deepEqual(removePersonInText('---\npeople: Mark, Wang\nassignedTo: WANG\n---\n', 'wang', known).problem, 'assigned', 'whatever the spelling');
+	});
+
+	it('本来就不在里面、没有 people 字段：原文不变', () => {
+		assert.deepEqual(removePersonInText(note, 'li', known), { text: note });
+		assert.deepEqual(removePersonInText('---\ntype: task\n---\n', 'mark', known), { text: '---\ntype: task\n---\n' });
+	});
+
+	it('拿掉最后一个人：写成空列表', () => {
+		assert.deepEqual(removePersonInText('---\npeople:\n  - mark\n---\n', 'mark', known), { text: '---\npeople: []\n---\n' });
+	});
+
+	it('没有属性区、写法读不懂：不改，并说明原因', () => {
+		assert.deepEqual(removePersonInText('# Title\n', 'mark', known), { text: '# Title\n', problem: 'no-properties' });
+		const odd = '---\npeople:\n  - mark\nassignedTo:\n  - name: wang\n---\n';
+		assert.deepEqual(removePersonInText(odd, 'mark', known), { text: odd, problem: 'unreadable' });
+	});
+});
+
+describe('选人窗口里列什么', () => {
+	it('membersInText：两个名单里现在有谁（整理过的名字）', () => {
+		assert.deepEqual(membersInText('---\npeople: Mark, wang\nassignedTo:\n  - Wang\n---\n', known), { people: ['mark', 'wang'], assignedTo: ['wang'] });
+		assert.deepEqual(membersInText('---\ntype: task\npeople:\n  - name: x\n---\n', known), { people: [], assignedTo: [] }, 'missing or unreadable: nobody');
+		assert.deepEqual(membersInText('no properties\n', known), { people: [], assignedTo: [] });
+	});
+
+	it('pickerEntries：已经在名单里的排前面，其余协作者按字母排；显示协作者笔记的文件名', () => {
+		assert.deepEqual(pickerEntries(['Zhao', 'anna', 'mark', 'wang'], ['wang', 'mark']), [
+			{ name: 'wang', key: 'wang' },
+			{ name: 'mark', key: 'mark' },
+			{ name: 'anna', key: 'anna' },
+			{ name: 'Zhao', key: 'zhao' },
+		]);
+	});
+
+	it('pickerEntries：名单里有、协作者里没有的名字也列出来，这样才能拿掉', () => {
+		assert.deepEqual(pickerEntries(['anna', 'mark'], ['oldname', 'mark']), [
+			{ name: 'oldname', key: 'oldname' },
+			{ name: 'mark', key: 'mark' },
+			{ name: 'anna', key: 'anna' },
+		]);
+		assert.deepEqual(pickerEntries(['Anna', 'anna', ' '], ['', 'anna', 'ANNA']), [{ name: 'Anna', key: 'anna' }], 'no duplicates, no blanks');
 	});
 });

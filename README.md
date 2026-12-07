@@ -12,6 +12,7 @@ The GenVoice team's plugin for task notes in a shared Obsidian vault.
 | People clean-up | After you save a note that has both `people` and `assignedTo` | One name per line, lower case, no duplicates; everyone in `assignedTo` is also in `people` |
 | Archiving | After you set `status: archived` | The note moves to `<top folder>/_Archived/<year>/<month>/<name>_<YYYYMMDDHHmm>.md` |
 | **Status picker** (properties panel) | You click the value of `status` | A menu opens with the choices from `All/status.md`, in the order of that file; the one you pick becomes the `status` |
+| **People picker** (properties panel, since 1.0.44) | You click the value of `people` or `assignedTo` | A window lists the collaborators (the notes in `All/Collaborators/`) with a tick on those already in the list; the name you pick is added, or removed if it was ticked |
 | **Set Task Status** (editor menu, and a command you can bind to a hotkey) | You pick a status | The same choices, for the note you are in |
 | **Assign Task To** (editor menu) | You pick a collaborator | `assignedTo` and `people`; choices are the notes in `All/Collaborators/` |
 | **Validate People in Folder** (command) | You run it | People clean-up for every note in the active note's folder and its subfolders |
@@ -20,6 +21,13 @@ The GenVoice team's plugin for task notes in a shared Obsidian vault.
 The folders and keywords can be changed in the plugin settings. Dashboards built on these properties need the Dataview plugin.
 
 The status choices are whatever `All/status.md` lists, one per line. To type a status by hand all the same, hold Alt, Ctrl, ⌘ or Shift while clicking the value, or move to it with the keyboard.
+
+Clicking the value of `people` or `assignedTo` works the same way, with a window you can search instead of a menu: a list of collaborators is too long for a menu, which cannot scroll. Type a few letters to narrow the list, then pick a name with the mouse or with Enter. The window stays open so you can pick several; Esc or a click outside closes it.
+
+- Someone you add to `assignedTo` is added to `people` as well, exactly as with **Assign Task To**. Picking a ticked name in `assignedTo` unassigns that person and leaves them in `people`.
+- Someone who is assigned cannot be taken out of `people`; the window marks them `assigned` and tells you to unassign them first.
+- A name that is in the list but is not a collaborator (left over from earlier) is shown too, so that you can remove it.
+- The × on a name still removes it, and holding Alt, Ctrl, ⌘ or Shift while clicking, or moving to the value with the keyboard, still lets you type a name by hand.
 
 ## Rules the plugin follows (since 1.0.42)
 

@@ -458,12 +458,21 @@ describe('点属性面板里的 status 选状态', () => {
 			assert.equal(events.mousedown.defaultPrevented || events.mousedown.stopped || events.click.defaultPrevented || events.click.stopped, false);
 		};
 		await passes(world.propertyValue('type'));
-		await passes(world.propertyValue('Status'), undefined); // 大小写不同是另一个属性，插件也写不了它
 		await passes(world.propertyValue('status'), { button: 2 });
 		for (const key of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) await passes(world.propertyValue('status'), { [key]: true });
 		await passes(world.propertyValue('status', { widget: 'multi-select-container' }));
 		await passes(world.propertyValue('status', { pane: null }));
 		await passes(world.propertyValue('status').closest('.metadata-property')); // 点在属性名那一侧
+		assert.equal(shownMenus.length, 0);
+		nothingHappened();
+	});
+
+	it('笔记里写的是 Status（大小写不同）：那是另一个属性，插件写不了它，不拦', async () => {
+		// Obsidian 把属性名转成小写放在页面上，所以页面上看不出区别，要看笔记本身
+		await start({ 'Web/a.md': task().replace('status: open', 'Status: open') });
+		world.open('Web/a.md');
+		const events = await world.click(world.propertyValue('Status'));
+		assert.equal(events.mousedown.defaultPrevented || events.click.defaultPrevented, false);
 		assert.equal(shownMenus.length, 0);
 		nothingHappened();
 	});

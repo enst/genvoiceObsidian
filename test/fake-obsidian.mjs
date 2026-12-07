@@ -118,10 +118,24 @@ export class SuggestModal {
 	setPlaceholder(text) {
 		this.placeholder = text;
 	}
+	setInstructions(instructions) {
+		this.instructions = instructions;
+	}
 	open() {
+		this.isOpen = true;
 		openModals.push(this);
 	}
-	close() { }
+	// 关窗口：Esc、点窗口外面，或者选了一项之后
+	close() {
+		if (!this.isOpen) return;
+		this.isOpen = false;
+		if (typeof this.onClose === 'function') this.onClose();
+	}
+	// 真的 Obsidian 里，点一项或者按回车走到这里：默认先关窗口，再处理选中的那一项
+	selectSuggestion(value, evt) {
+		this.close();
+		this.onChooseSuggestion(value, evt);
+	}
 }
 
 export class PluginSettingTab {
@@ -539,9 +553,32 @@ export class World {
 	}
 
 	// 属性面板里某个属性的值（一个页面元素）。widget 是值的控件：文本属性是 metadata-input-longtext
+	// 和真的 Obsidian 一样，属性名在页面上是小写的（assignedTo → assignedto）
 	propertyValue(key, { widget = 'metadata-input-longtext', pane = this.tabEl } = {}) {
-		const row = new FakeNode('metadata-property', { 'data-property-key': key }, new FakeNode('metadata-container', {}, pane));
+		const row = new FakeNode('metadata-property', { 'data-property-key': key.toLowerCase() }, new FakeNode('metadata-container', {}, pane));
 		return new FakeNode(widget, {}, new FakeNode('metadata-property-value', {}, row));
+	}
+
+	// 属性面板里一个列表属性的值：每个名字是一个小方块（带 ×），最后是输入框。
+	// 返回里面可以点的几个地方：input 输入框，blank 值区域的空白处，pill(i) 第 i 个名字，remove(i) 它的 ×
+	listValue(key, names = [], { pane = this.tabEl } = {}) {
+		const row = new FakeNode('metadata-property', { 'data-property-key': key.toLowerCase() }, new FakeNode('metadata-container', {}, pane));
+		const container = new FakeNode('multi-select-container', {}, new FakeNode('metadata-property-value', { 'data-property-type': 'multitext' }, row));
+		const pills = names.map(() => {
+			const pill = new FakeNode('multi-select-pill', {}, container);
+			return { content: new FakeNode('multi-select-pill-content', {}, pill), remove: new FakeNode('multi-select-pill-remove-button', {}, pill) };
+		});
+		return {
+			input: new FakeNode('multi-select-input', {}, container),
+			blank: container,
+			pill: (i) => pills[i].content,
+			remove: (i) => pills[i].remove,
+		};
+	}
+
+	// 弹出的窗口的背景（窗口外面那一层）。点它，Obsidian 会把窗口关掉
+	modalBackground() {
+		return new FakeNode('modal-bg');
 	}
 
 	// 鼠标点一下某个页面元素。返回浏览器的两个事件，可以看它们有没有被插件拦下

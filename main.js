@@ -437,6 +437,79 @@ var ChoiceSuggestionModal = class extends import_obsidian2.SuggestModal {
     this.onChoose(item);
   }
 };
+var PeoplePickerModal = class extends import_obsidian2.SuggestModal {
+  // load：重新读这篇笔记现在的名单（笔记不在了返回 null）；toggle：把一个人加进去或者拿掉；closed：窗口关了
+  constructor(app, placeholder, initial, load, toggle, closed) {
+    super(app);
+    this.rows = /* @__PURE__ */ new Map();
+    // 现在显示着的各行，选了之后直接改它们的勾
+    this.busy = false;
+    this.state = initial;
+    this.load = load;
+    this.toggle = toggle;
+    this.closed = closed;
+    this.setPlaceholder(placeholder);
+    this.emptyStateText = "No collaborator matches";
+    this.setInstructions([
+      { command: "\u21B5", purpose: "add or remove" },
+      { command: "esc", purpose: "done" }
+    ]);
+  }
+  getSuggestions(query) {
+    this.rows.clear();
+    const wanted = query.trim().toLowerCase();
+    return this.state.entries.filter((entry) => entry.key.includes(wanted));
+  }
+  // 一行右边的标记：在名单里的打勾；拿不掉的另外说明原因
+  markFor(entry) {
+    if (!this.state.members.has(entry.key))
+      return "";
+    return this.state.locked.has(entry.key) ? "\u2713 assigned" : "\u2713";
+  }
+  renderSuggestion(entry, el) {
+    el.addClass("genvoice-person");
+    el.createSpan({ text: entry.name });
+    el.createSpan({ cls: "genvoice-person-mark", text: this.markFor(entry) });
+    el.toggleClass("is-member", this.state.members.has(entry.key));
+    this.rows.set(entry.key, el);
+  }
+  // 选了一个名字：改笔记，窗口留着。（默认的做法是先关窗口再处理。）
+  selectSuggestion(entry, evt) {
+    void this.choose(entry);
+  }
+  async choose(entry) {
+    if (this.busy)
+      return;
+    this.busy = true;
+    try {
+      await this.toggle(entry, this.state.members.has(entry.key));
+      const next = await this.load();
+      if (next === null) {
+        this.close();
+        return;
+      }
+      this.state = next;
+      for (const shown of next.entries) {
+        const row = this.rows.get(shown.key);
+        if (!row)
+          continue;
+        row.toggleClass("is-member", next.members.has(shown.key));
+        const mark = row.querySelector(".genvoice-person-mark");
+        if (mark)
+          mark.textContent = this.markFor(shown);
+      }
+    } catch (error) {
+      console.error("GenVoice: could not update the people of this note:", error);
+    } finally {
+      this.busy = false;
+    }
+  }
+  onChooseSuggestion(entry, evt) {
+  }
+  onClose() {
+    this.closed();
+  }
+};
 
 // src/assets.ts
 function updateLastEditDate(editor, settings) {
@@ -777,6 +850,85 @@ function assignInText(text, name, known) {
     out = (_d = setFrontmatterKey(out, "people", renderList("people", next.people))) != null ? _d : out;
   }
   return { text: out };
+}
+function unassignInText(text, name, known) {
+  var _a;
+  if (!hasFrontmatter(text))
+    return { text, problem: "no-properties" };
+  const assignedTo = readFrontmatterList(text, "assignedTo");
+  if (!assignedTo)
+    return { text };
+  if (assignedTo.items === null)
+    return { text, problem: "unreadable" };
+  const gone = cleanNames([name], known);
+  const before = cleanNames(assignedTo.items, known);
+  const next = before.filter((person) => !gone.includes(person));
+  if (next.length === before.length)
+    return { text };
+  return { text: (_a = setFrontmatterKey(text, "assignedTo", renderList("assignedTo", next))) != null ? _a : text };
+}
+function addPersonInText(text, name, known) {
+  var _a, _b, _c;
+  if (!hasFrontmatter(text))
+    return { text, problem: "no-properties" };
+  const people = readFrontmatterList(text, "people");
+  const assignedTo = readFrontmatterList(text, "assignedTo");
+  if (people && people.items === null || assignedTo && assignedTo.items === null)
+    return { text, problem: "unreadable" };
+  const before = (_a = people == null ? void 0 : people.items) != null ? _a : [];
+  const next = normalizePeople([...before, name], (_b = assignedTo == null ? void 0 : assignedTo.items) != null ? _b : [], known).people;
+  if (people && sameMembers(before, next))
+    return { text };
+  return { text: (_c = setFrontmatterKey(text, "people", renderList("people", next), true)) != null ? _c : text };
+}
+function removePersonInText(text, name, known) {
+  var _a, _b;
+  if (!hasFrontmatter(text))
+    return { text, problem: "no-properties" };
+  const people = readFrontmatterList(text, "people");
+  const assignedTo = readFrontmatterList(text, "assignedTo");
+  if (!people)
+    return { text };
+  if (people.items === null || assignedTo && assignedTo.items === null)
+    return { text, problem: "unreadable" };
+  const gone = cleanNames([name], known);
+  const assigned = cleanNames((_a = assignedTo == null ? void 0 : assignedTo.items) != null ? _a : [], known);
+  if (gone.some((person) => assigned.includes(person)))
+    return { text, problem: "assigned" };
+  const before = cleanNames(people.items, known);
+  const next = before.filter((person) => !gone.includes(person));
+  if (next.length === before.length)
+    return { text };
+  return { text: (_b = setFrontmatterKey(text, "people", renderList("people", next))) != null ? _b : text };
+}
+function membersInText(text, known) {
+  const read = (key) => {
+    var _a, _b;
+    return cleanNames((_b = (_a = readFrontmatterList(text, key)) == null ? void 0 : _a.items) != null ? _b : [], known);
+  };
+  return { people: read("people"), assignedTo: read("assignedTo") };
+}
+function pickerEntries(collaborators, members) {
+  var _a, _b;
+  const display = /* @__PURE__ */ new Map();
+  for (const name of collaborators) {
+    const key = name.trim().toLowerCase();
+    if (key !== "" && !display.has(key))
+      display.set(key, name.trim());
+  }
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const member of members) {
+    const key = member.trim().toLowerCase();
+    if (key === "" || seen.has(key))
+      continue;
+    seen.add(key);
+    out.push({ name: (_a = display.get(key)) != null ? _a : member.trim(), key });
+  }
+  const rest = [...display.keys()].filter((key) => !seen.has(key)).sort();
+  for (const key of rest)
+    out.push({ name: (_b = display.get(key)) != null ? _b : key, key });
+  return out;
 }
 function setStatusInText(text, status) {
   return setFrontmatterKey(text, "status", renderScalar("status", status));
@@ -1352,6 +1504,8 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.archiving = /* @__PURE__ */ new Set();
     this.watchedDocuments = /* @__PURE__ */ new Set();
     this.statusMenu = null;
+    // 点 status 弹出来的那个菜单，和它属于哪一行
+    this.pickerOpen = false;
     // 企微通知，说明见 ./src/notify.ts
     this.knownCache = null;
   }
@@ -1377,20 +1531,32 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       this.registerDomEvent(doc, type, () => this.local.input(Date.now()), { capture: true, passive: true });
     }
     this.registerDomEvent(doc, "mousedown", (evt) => {
-      if (this.statusClick(evt) === null)
+      if (!this.strayDoubleClick(evt) && this.statusClick(evt) === null && this.peopleClick(evt) === null)
         return;
       evt.preventDefault();
       evt.stopPropagation();
     }, { capture: true });
     this.registerDomEvent(doc, "click", (evt) => {
+      if (this.strayDoubleClick(evt)) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        return;
+      }
       const hit = this.statusClick(evt);
-      if (hit === null)
+      if (hit !== null) {
+        evt.preventDefault();
+        evt.stopPropagation();
+        if (evt.detail > 1)
+          return;
+        this.toggleStatusMenu(hit.file, hit.row, evt);
+        return;
+      }
+      const person = this.peopleClick(evt);
+      if (person === null)
         return;
       evt.preventDefault();
       evt.stopPropagation();
-      if (evt.detail > 1)
-        return;
-      this.toggleStatusMenu(hit.file, hit.row, evt);
+      void this.openPeoplePicker(person.file, person.field);
     }, { capture: true });
   }
   // 功能：点属性面板里 status 的值，弹出状态词表里的选项（实时预览、阅读视图、侧栏的文件属性都一样）
@@ -1412,9 +1578,126 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     if (value.querySelector(".metadata-input-longtext") === null)
       return null;
     const file = this.noteOfElement(row);
-    if (file === null || !this.synchub.canWrite(file.path))
+    if (file === null || !this.synchub.canWrite(file.path) || !this.hasProperty(file, STATUS_KEY))
       return null;
     return { file, row };
+  }
+  // 这篇笔记的属性区里有没有这个属性，大小写也要一样。
+  // Obsidian 把属性名转成小写放在页面上，所以页面上的 status 也可能是笔记里的 Status：
+  // 那是另一个属性，插件改不了它（它只认 status），就不要拦这次点击。
+  hasProperty(file, key) {
+    var _a;
+    const frontmatter = (_a = this.app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter;
+    return frontmatter !== void 0 && frontmatter !== null && Object.prototype.hasOwnProperty.call(frontmatter, key);
+  }
+  // 功能：点属性面板里 people 或 assignedTo 的值，从协作者名单里选人（实时预览、阅读视图、侧栏的文件属性都一样）
+  //	- 返回这次点击要改的笔记和属性；不归这个功能管的点击返回 null，Obsidian 照常处理
+  //	- 点已有的名字、点名字上的 ×，不拦：Obsidian 自己会选中或删掉它
+  //	- 按住 Alt / Ctrl / ⌘ / Shift 再点，或者用键盘进到输入框，仍然可以手动输入
+  //	- 没有协作者名单、只读的笔记、属性既不是列表也不是文本时不拦
+  //	- Obsidian 把属性名转成小写放在页面上（assignedTo 是 assignedto），所以先不分大小写地认出这一行，
+  //	  再用 hasProperty() 确认笔记里的属性名确实是 people / assignedTo
+  peopleClick(evt) {
+    var _a;
+    if (evt.button !== 0 || evt.altKey || evt.ctrlKey || evt.metaKey || evt.shiftKey)
+      return null;
+    const target = evt.target;
+    if (!target || typeof target.closest !== "function")
+      return null;
+    const value = target.closest(".metadata-property-value");
+    const row = value == null ? void 0 : value.closest(".metadata-property");
+    if (!value || !row)
+      return null;
+    const key = ((_a = row.getAttribute("data-property-key")) != null ? _a : "").toLowerCase();
+    const field = key === "people" ? "people" : key === "assignedto" ? "assignedTo" : null;
+    if (field === null)
+      return null;
+    if (value.querySelector(".multi-select-container") === null && value.querySelector(".metadata-input-longtext") === null)
+      return null;
+    if (target.closest(".multi-select-pill") !== null)
+      return null;
+    const file = this.noteOfElement(row);
+    if (file === null || !this.synchub.canWrite(file.path) || !this.hasProperty(file, field))
+      return null;
+    if (collaboratorNames(this.app, this.settings).length === 0)
+      return null;
+    return { file, field };
+  }
+  // 选人窗口开着时，双击的第二下不算数：
+  //	- 双击属性的值：第一下弹出窗口，第二下落在窗口的背景上，Obsidian 会当成 “点窗口外面” 把它关掉
+  //	- 双击窗口里的一个名字：会加进去又拿掉
+  // 实测（Obsidian 1.15.1）第一种情况窗口一闪就没了。
+  strayDoubleClick(evt) {
+    return this.pickerOpen && evt.detail > 1;
+  }
+  // 这篇笔记的这个属性里现在有谁，以及选人窗口里该列出哪些名字。笔记不在了返回 null
+  async pickerState(file, field) {
+    if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof import_obsidian6.TFile))
+      return null;
+    const now = membersInText(await this.app.vault.read(file), knownNames(this.app, this.settings));
+    const members = field === "people" ? now.people : now.assignedTo;
+    return {
+      entries: pickerEntries(collaboratorNames(this.app, this.settings), members),
+      members: new Set(members),
+      // people 里还被指派着的人拿不掉：要先取消指派
+      locked: new Set(field === "people" ? now.assignedTo : [])
+    };
+  }
+  async openPeoplePicker(file, field) {
+    if (this.pickerOpen)
+      return;
+    this.pickerOpen = true;
+    try {
+      const initial = await this.pickerState(file, field);
+      if (initial === null) {
+        this.pickerOpen = false;
+        return;
+      }
+      const modal = new PeoplePickerModal(
+        this.app,
+        field === "people" ? "Add or remove people for this note\u2026" : "Assign this task to\u2026 (pick someone again to unassign)",
+        initial,
+        () => this.pickerState(file, field),
+        (entry, isMember) => this.togglePerson(file, field, entry.name, isMember),
+        () => {
+          this.pickerOpen = false;
+        }
+      );
+      modal.open();
+    } catch (error) {
+      this.pickerOpen = false;
+      console.error("GenVoice: could not open the people picker:", error);
+    }
+  }
+  // 选人窗口里选了一个名字：不在名单里就加进去，在就拿掉
+  //	- 加进 assignedTo 和右键菜单的 Assign Task To 是同一个改写：他也会在 people 里
+  //	- 只改这一个属性（加进 assignedTo 时还有 people），最近更改日期换成今天
+  async togglePerson(file, field, name, isMember) {
+    if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof import_obsidian6.TFile))
+      return;
+    if (!await this.canEdit(file))
+      return;
+    const known = knownNames(this.app, this.settings);
+    const change = field === "assignedTo" ? isMember ? unassignInText : assignInText : isMember ? removePersonInText : addPersonInText;
+    const problem = change(await this.app.vault.read(file), name, known).problem;
+    if (problem === "no-properties") {
+      new import_obsidian6.Notice("No properties found in current file");
+      return;
+    }
+    if (problem === "unreadable") {
+      new import_obsidian6.Notice(`Could not update ${field} automatically. Please edit the properties by hand.`);
+      return;
+    }
+    if (problem === "assigned") {
+      new import_obsidian6.Notice(`${name} is assigned to this task. Unassign them first (click assignedTo).`, 8e3);
+      return;
+    }
+    await editNote(
+      this.app,
+      file,
+      this.withLastEditDate((text) => change(text, name, known).text),
+      () => this.local.mark(file.path, Date.now())
+    );
   }
   // 页面上的一个元素属于哪篇笔记（它所在的标签页或侧栏视图显示的那一篇）
   noteOfElement(el) {
