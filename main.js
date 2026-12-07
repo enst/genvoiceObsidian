@@ -438,8 +438,9 @@ var ChoiceSuggestionModal = class extends import_obsidian2.SuggestModal {
   }
 };
 var PeoplePickerModal = class extends import_obsidian2.SuggestModal {
-  // load：重新读这篇笔记现在的名单（笔记不在了返回 null）；toggle：把一个人加进去或者拿掉；closed：窗口关了
-  constructor(app, placeholder, initial, load, toggle, closed) {
+  // load：重新读这篇笔记现在的名单（笔记不在了返回 null）；toggle：把一个人加进去或者拿掉；closed：窗口关了；
+  // single：这个属性只有一个人，选了就关窗口
+  constructor(app, placeholder, initial, load, toggle, closed, single = false) {
     super(app);
     this.rows = /* @__PURE__ */ new Map();
     // 现在显示着的各行，选了之后直接改它们的勾
@@ -448,12 +449,10 @@ var PeoplePickerModal = class extends import_obsidian2.SuggestModal {
     this.load = load;
     this.toggle = toggle;
     this.closed = closed;
+    this.single = single;
     this.setPlaceholder(placeholder);
     this.emptyStateText = "No collaborator matches";
-    this.setInstructions([
-      { command: "\u21B5", purpose: "add or remove" },
-      { command: "esc", purpose: "done" }
-    ]);
+    this.setInstructions(single ? [{ command: "\u21B5", purpose: "choose" }, { command: "esc", purpose: "cancel" }] : [{ command: "\u21B5", purpose: "add or remove" }, { command: "esc", purpose: "done" }]);
   }
   getSuggestions(query) {
     this.rows.clear();
@@ -483,6 +482,10 @@ var PeoplePickerModal = class extends import_obsidian2.SuggestModal {
     this.busy = true;
     try {
       await this.toggle(entry, this.state.members.has(entry.key));
+      if (this.single) {
+        this.close();
+        return;
+      }
       const next = await this.load();
       if (next === null) {
         this.close();
@@ -901,12 +904,28 @@ function removePersonInText(text, name, known) {
     return { text };
   return { text: (_b = setFrontmatterKey(text, "people", renderList("people", next))) != null ? _b : text };
 }
+function setCreatedByInText(text, name, known) {
+  var _a;
+  if (!hasFrontmatter(text))
+    return { text, problem: "no-properties" };
+  const createdBy = readFrontmatterList(text, "createdBy");
+  if (!createdBy)
+    return { text };
+  if (createdBy.items === null)
+    return { text, problem: "unreadable" };
+  const wanted = cleanNames([name], known);
+  if (wanted.length !== 1)
+    return { text, problem: "unreadable" };
+  if (createdBy.items.length === 1 && createdBy.items[0] === wanted[0])
+    return { text };
+  return { text: (_a = setFrontmatterKey(text, "createdBy", renderScalar("createdBy", wanted[0]))) != null ? _a : text };
+}
 function membersInText(text, known) {
   const read = (key) => {
     var _a, _b;
     return cleanNames((_b = (_a = readFrontmatterList(text, key)) == null ? void 0 : _a.items) != null ? _b : [], known);
   };
-  return { people: read("people"), assignedTo: read("assignedTo") };
+  return { people: read("people"), assignedTo: read("assignedTo"), createdBy: read("createdBy") };
 }
 function pickerEntries(collaborators, members) {
   var _a, _b;
@@ -1487,6 +1506,7 @@ var SyncHubContext = class {
 // main.ts
 var STATUS_FILE = "All/status.md";
 var STATUS_KEY = "status";
+var DOUBLE_CLICK_MS = 500;
 var NOTIFY_STORE = "genvoice-notify";
 var NOTIFY_TICK_MS = 5e3;
 var KNOWN_NAMES_TTL_MS = 5e3;
@@ -1506,6 +1526,8 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.statusMenu = null;
     // 点 status 弹出来的那个菜单，和它属于哪一行
     this.pickerOpen = false;
+    // 选人窗口开着
+    this.pickerClosedAt = Number.NEGATIVE_INFINITY;
     // 企微通知，说明见 ./src/notify.ts
     this.knownCache = null;
   }
@@ -1590,13 +1612,14 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     const frontmatter = (_a = this.app.metadataCache.getFileCache(file)) == null ? void 0 : _a.frontmatter;
     return frontmatter !== void 0 && frontmatter !== null && Object.prototype.hasOwnProperty.call(frontmatter, key);
   }
-  // 功能：点属性面板里 people 或 assignedTo 的值，从协作者名单里选人（实时预览、阅读视图、侧栏的文件属性都一样）
+  // 功能：点属性面板里 people、assignedTo 或 createdBy 的值，从协作者名单里选人（实时预览、阅读视图、侧栏的文件属性都一样）
+  //	- people、assignedTo 可以选好几个人；createdBy 只有一个人，选了就换成他
   //	- 返回这次点击要改的笔记和属性；不归这个功能管的点击返回 null，Obsidian 照常处理
   //	- 点已有的名字、点名字上的 ×，不拦：Obsidian 自己会选中或删掉它
   //	- 按住 Alt / Ctrl / ⌘ / Shift 再点，或者用键盘进到输入框，仍然可以手动输入
   //	- 没有协作者名单、只读的笔记、属性既不是列表也不是文本时不拦
   //	- Obsidian 把属性名转成小写放在页面上（assignedTo 是 assignedto），所以先不分大小写地认出这一行，
-  //	  再用 hasProperty() 确认笔记里的属性名确实是 people / assignedTo
+  //	  再用 hasProperty() 确认笔记里的属性名确实是 people / assignedTo / createdBy
   peopleClick(evt) {
     var _a;
     if (evt.button !== 0 || evt.altKey || evt.ctrlKey || evt.metaKey || evt.shiftKey)
@@ -1609,7 +1632,7 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     if (!value || !row)
       return null;
     const key = ((_a = row.getAttribute("data-property-key")) != null ? _a : "").toLowerCase();
-    const field = key === "people" ? "people" : key === "assignedto" ? "assignedTo" : null;
+    const field = key === "people" ? "people" : key === "assignedto" ? "assignedTo" : key === "createdby" ? "createdBy" : null;
     if (field === null)
       return null;
     if (value.querySelector(".multi-select-container") === null && value.querySelector(".metadata-input-longtext") === null)
@@ -1623,19 +1646,20 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       return null;
     return { file, field };
   }
-  // 选人窗口开着时，双击的第二下不算数：
+  // 选人窗口开着时、和刚关掉的一小会儿里，双击的第二下不算数：
   //	- 双击属性的值：第一下弹出窗口，第二下落在窗口的背景上，Obsidian 会当成 “点窗口外面” 把它关掉
   //	- 双击窗口里的一个名字：会加进去又拿掉
+  //	- createdBy 选了就关窗口：双击名字时，第二下会落在窗口后面的笔记上，可能又点开一个窗口
   // 实测（Obsidian 1.15.1）第一种情况窗口一闪就没了。
   strayDoubleClick(evt) {
-    return this.pickerOpen && evt.detail > 1;
+    return evt.detail > 1 && (this.pickerOpen || Date.now() - this.pickerClosedAt < DOUBLE_CLICK_MS);
   }
   // 这篇笔记的这个属性里现在有谁，以及选人窗口里该列出哪些名字。笔记不在了返回 null
   async pickerState(file, field) {
     if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof import_obsidian6.TFile))
       return null;
     const now = membersInText(await this.app.vault.read(file), knownNames(this.app, this.settings));
-    const members = field === "people" ? now.people : now.assignedTo;
+    const members = now[field];
     return {
       entries: pickerEntries(collaboratorNames(this.app, this.settings), members),
       members: new Set(members),
@@ -1653,15 +1677,18 @@ var TextPlugin = class extends import_obsidian6.Plugin {
         this.pickerOpen = false;
         return;
       }
+      const placeholder = field === "people" ? "Add or remove people for this note\u2026" : field === "assignedTo" ? "Assign this task to\u2026 (pick someone again to unassign)" : "Who created this note?";
       const modal = new PeoplePickerModal(
         this.app,
-        field === "people" ? "Add or remove people for this note\u2026" : "Assign this task to\u2026 (pick someone again to unassign)",
+        placeholder,
         initial,
         () => this.pickerState(file, field),
         (entry, isMember) => this.togglePerson(file, field, entry.name, isMember),
         () => {
           this.pickerOpen = false;
-        }
+          this.pickerClosedAt = Date.now();
+        },
+        field === "createdBy"
       );
       modal.open();
     } catch (error) {
@@ -1669,7 +1696,7 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       console.error("GenVoice: could not open the people picker:", error);
     }
   }
-  // 选人窗口里选了一个名字：不在名单里就加进去，在就拿掉
+  // 选人窗口里选了一个名字：不在名单里就加进去，在就拿掉；createdBy 是换成他（已经是他就不动）
   //	- 加进 assignedTo 和右键菜单的 Assign Task To 是同一个改写：他也会在 people 里
   //	- 只改这一个属性（加进 assignedTo 时还有 people），最近更改日期换成今天
   async togglePerson(file, field, name, isMember) {
@@ -1678,7 +1705,7 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     if (!await this.canEdit(file))
       return;
     const known = knownNames(this.app, this.settings);
-    const change = field === "assignedTo" ? isMember ? unassignInText : assignInText : isMember ? removePersonInText : addPersonInText;
+    const change = field === "assignedTo" ? isMember ? unassignInText : assignInText : field === "people" ? isMember ? removePersonInText : addPersonInText : setCreatedByInText;
     const problem = change(await this.app.vault.read(file), name, known).problem;
     if (problem === "no-properties") {
       new import_obsidian6.Notice("No properties found in current file");

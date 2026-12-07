@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
-	addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setStatusInText, tidyPeopleText, unassignInText,
+	addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setCreatedByInText, setStatusInText, tidyPeopleText, unassignInText,
 } from './.build/people.mjs';
 
 const known = new Set(['mark', 'wang', 'anna']);
@@ -205,11 +205,44 @@ describe('removePersonInText：从 people 里拿掉一个人', () => {
 	});
 });
 
+describe('setCreatedByInText：把 createdBy 换成一个人', () => {
+	const note = '---\ntype: task\npeople:\n  - mark\nassignedTo:\n  - mark\ncreatedBy: mark\n# keep\ndueDate:\n---\nbody\n';
+
+	it('只动 createdBy 那一行；名字存成小写', () => {
+		assert.deepEqual(setCreatedByInText(note, 'Anna', known), { text: note.replace('createdBy: mark', 'createdBy: anna') });
+	});
+
+	it('已经是他了：不变', () => {
+		assert.deepEqual(setCreatedByInText(note, 'mark', known), { text: note });
+		assert.deepEqual(setCreatedByInText(note, 'Mark', known), { text: note });
+		const asList = '---\ncreatedBy:\n  - mark\n---\n';
+		assert.deepEqual(setCreatedByInText(asList, 'mark', known), { text: asList }, 'however it is written, it is left as it is');
+	});
+
+	it('空着的 createdBy：填上', () => {
+		assert.deepEqual(setCreatedByInText('---\ncreatedBy: \nstatus: open\n---\n', 'wang', known), { text: '---\ncreatedBy: wang\nstatus: open\n---\n' });
+		assert.deepEqual(setCreatedByInText('---\ncreatedBy:\n---\n', 'wang', known), { text: '---\ncreatedBy: wang\n---\n' });
+	});
+
+	it('写成了列表、写了好几个人：换成一个人', () => {
+		assert.deepEqual(setCreatedByInText('---\ncreatedBy:\n  - mark\n  - wang\nstatus: open\n---\n', 'anna', known), { text: '---\ncreatedBy: anna\nstatus: open\n---\n' });
+		assert.deepEqual(setCreatedByInText('---\ncreatedBy: [mark]\n---\n', 'anna', known), { text: '---\ncreatedBy: anna\n---\n' });
+	});
+
+	it('没有这个字段：原文不变；没有属性区、写法读不懂：不改，并说明原因', () => {
+		assert.deepEqual(setCreatedByInText('---\ntype: task\n---\n', 'anna', known), { text: '---\ntype: task\n---\n' });
+		assert.deepEqual(setCreatedByInText('# Title\n', 'anna', known), { text: '# Title\n', problem: 'no-properties' });
+		const odd = '---\ncreatedBy:\n  - name: mark\n---\n';
+		assert.deepEqual(setCreatedByInText(odd, 'anna', known), { text: odd, problem: 'unreadable' });
+		assert.deepEqual(setCreatedByInText(note, 'not a name', known), { text: note, problem: 'unreadable' }, 'two words are not one person');
+	});
+});
+
 describe('选人窗口里列什么', () => {
-	it('membersInText：两个名单里现在有谁（整理过的名字）', () => {
-		assert.deepEqual(membersInText('---\npeople: Mark, wang\nassignedTo:\n  - Wang\n---\n', known), { people: ['mark', 'wang'], assignedTo: ['wang'] });
-		assert.deepEqual(membersInText('---\ntype: task\npeople:\n  - name: x\n---\n', known), { people: [], assignedTo: [] }, 'missing or unreadable: nobody');
-		assert.deepEqual(membersInText('no properties\n', known), { people: [], assignedTo: [] });
+	it('membersInText：三个属性里现在有谁（整理过的名字）', () => {
+		assert.deepEqual(membersInText('---\npeople: Mark, wang\nassignedTo:\n  - Wang\ncreatedBy: Anna\n---\n', known), { people: ['mark', 'wang'], assignedTo: ['wang'], createdBy: ['anna'] });
+		assert.deepEqual(membersInText('---\ntype: task\npeople:\n  - name: x\n---\n', known), { people: [], assignedTo: [], createdBy: [] }, 'missing or unreadable: nobody');
+		assert.deepEqual(membersInText('no properties\n', known), { people: [], assignedTo: [], createdBy: [] });
 	});
 
 	it('pickerEntries：已经在名单里的排前面，其余协作者按字母排；显示协作者笔记的文件名', () => {

@@ -73,9 +73,11 @@ export class ChoiceSuggestionModal extends SuggestModal<string> {
 	}
 }
 
-// 属性面板里点 people / assignedTo 时弹出的选人窗口。
+// 属性面板里点 people / assignedTo / createdBy 时弹出的选人窗口。
 //	- 列出协作者名单，可以输入几个字母过滤；已经在名单里的打勾
-//	- 选一个名字就是加进去或者拿掉，窗口不关，可以接着选；按 Esc 或者点窗口外面结束
+//	- people、assignedTo 可以有好几个人：选一个名字就是加进去或者拿掉，窗口不关，可以接着选；
+//	  按 Esc 或者点窗口外面结束
+//	- createdBy 只有一个人（single）：选了就换成他，窗口关掉
 //	- 用窗口而不是 status 那样的下拉菜单：菜单不能滚动，协作者一多就放不下（30 个名字要 760 像素高）
 
 export interface PickerState {
@@ -90,23 +92,26 @@ export class PeoplePickerModal extends SuggestModal<PickerEntry> {
 	private load: () => Promise<PickerState | null>;
 	private toggle: (entry: PickerEntry, isMember: boolean) => Promise<void>;
 	private closed: () => void;
+	private single: boolean;
 	private rows = new Map<string, HTMLElement>(); // 现在显示着的各行，选了之后直接改它们的勾
 	private busy = false;
 
-	// load：重新读这篇笔记现在的名单（笔记不在了返回 null）；toggle：把一个人加进去或者拿掉；closed：窗口关了
+	// load：重新读这篇笔记现在的名单（笔记不在了返回 null）；toggle：把一个人加进去或者拿掉；closed：窗口关了；
+	// single：这个属性只有一个人，选了就关窗口
 	constructor(app: App, placeholder: string, initial: PickerState,
-		load: () => Promise<PickerState | null>, toggle: (entry: PickerEntry, isMember: boolean) => Promise<void>, closed: () => void) {
+		load: () => Promise<PickerState | null>, toggle: (entry: PickerEntry, isMember: boolean) => Promise<void>, closed: () => void,
+		single = false) {
 		super(app);
 		this.state = initial;
 		this.load = load;
 		this.toggle = toggle;
 		this.closed = closed;
+		this.single = single;
 		this.setPlaceholder(placeholder);
 		this.emptyStateText = 'No collaborator matches';
-		this.setInstructions([
-			{ command: '↵', purpose: 'add or remove' },
-			{ command: 'esc', purpose: 'done' },
-		]);
+		this.setInstructions(single
+			? [{ command: '↵', purpose: 'choose' }, { command: 'esc', purpose: 'cancel' }]
+			: [{ command: '↵', purpose: 'add or remove' }, { command: 'esc', purpose: 'done' }]);
 	}
 
 	getSuggestions(query: string): PickerEntry[] {
@@ -139,6 +144,10 @@ export class PeoplePickerModal extends SuggestModal<PickerEntry> {
 		this.busy = true;
 		try {
 			await this.toggle(entry, this.state.members.has(entry.key));
+			if (this.single) {
+				this.close();
+				return;
+			}
 			const next = await this.load();
 			if (next === null) {
 				this.close(); // 笔记已经不在了

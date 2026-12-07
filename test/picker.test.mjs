@@ -183,6 +183,83 @@ describe('点 people 的值', () => {
 	});
 });
 
+describe('点 createdBy 的值', () => {
+	it('弹出同样的窗口，现在的创建人打勾；这个属性只有一个人，提示也不一样', async () => {
+		await start({ 'Web/a.md': task({ people: ['mark', 'wang'], assignedTo: ['wang'] }) });
+		world.open('Web/a.md');
+		// createdBy 是文本属性，Obsidian 显示成一个文本框
+		assert.ok(intercepted(await world.click(world.propertyValue('createdBy'))));
+		assert.equal(picker().placeholder, 'Who created this note?');
+		assert.deepEqual(picker().instructions, [{ command: '↵', purpose: 'choose' }, { command: 'esc', purpose: 'cancel' }]);
+		assert.deepEqual(names(picker()), ['mark', 'anna', 'wang', 'Zhao']);
+		assert.deepEqual(marks(picker()), { mark: '✓', anna: '', wang: '', Zhao: '' });
+		assert.deepEqual(world.fileWrites, []);
+	});
+
+	it('选一个人：createdBy 换成他，日期换成今天，people 和 assignedTo 不动；窗口关掉', async () => {
+		await start({ 'Web/a.md': task() });
+		world.open('Web/a.md');
+		await world.click(world.propertyValue('createdBy'));
+		await pick(picker(), 'Zhao');
+		assert.equal(world.text('Web/a.md'), task().replace('createdBy: mark', 'createdBy: zhao').replace('2026-03-30', today()));
+		assert.equal(picker().isOpen, false, 'one person only: the window closes after the choice');
+		await world.click(world.propertyValue('createdBy'));
+		assert.deepEqual(marks(picker()), { Zhao: '✓', anna: '', mark: '', wang: '' }, 'opened again: the new creator is ticked (shown as the collaborator note is named)');
+	});
+
+	it('选的就是现在的创建人：不改，窗口关掉', async () => {
+		await start({ 'Web/a.md': task() });
+		world.open('Web/a.md');
+		await world.click(world.propertyValue('createdBy'));
+		await pick(picker(), 'mark');
+		assert.deepEqual(world.fileWrites, []);
+		assert.equal(picker().isOpen, false);
+	});
+
+	it('空着的 createdBy', async () => {
+		await start({ 'Web/a.md': task().replace('createdBy: mark', 'createdBy:') });
+		world.open('Web/a.md');
+		await world.click(world.propertyValue('createdBy'));
+		assert.deepEqual(marks(picker()), { anna: '', mark: '', wang: '', Zhao: '' });
+		await pick(picker(), 'anna');
+		assert.match(world.text('Web/a.md'), /\ncreatedBy: anna\n/);
+	});
+
+	it('双击名字：第一下选中并关了窗口，第二下落在后面的笔记上，不能又点开别的', async () => {
+		await start({ 'Web/a.md': task() });
+		world.open('Web/a.md');
+		await world.click(world.propertyValue('createdBy'));
+		await pick(picker(), 'anna');
+		assert.equal(openModals.length, 1);
+		assert.ok(intercepted(await world.click(world.listValue('people', ['mark']).input, { detail: 2 })));
+		assert.equal(openModals.length, 1, 'no second window');
+	});
+
+	it('按住修饰键、只读的笔记、笔记里写的是 CreatedBy：不拦', async () => {
+		const hidden = {
+			'.synchub/client-config.json': JSON.stringify({ schema: 1, personal_dir: '个人/mark' }),
+			'.synchub/permissions.json': JSON.stringify({ schema: 1, default: 'none', entries: [{ path: 'All', level: 'read' }, { path: 'Web', level: 'write' }, { path: 'Locked', level: 'read' }] }),
+		};
+		await start({ 'Web/a.md': task(), 'Locked/b.md': task(), 'Web/c.md': '---\nCreatedBy: mark\n---\n' }, hidden);
+		world.open('Web/a.md');
+		for (const key of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) assert.ok(untouched(await world.click(world.propertyValue('createdBy'), { [key]: true })), key);
+		world.open('Locked/b.md');
+		assert.ok(untouched(await world.click(world.propertyValue('createdBy'))));
+		world.open('Web/c.md');
+		assert.ok(untouched(await world.click(world.propertyValue('CreatedBy'))));
+		nothingHappened();
+	});
+
+	it('换创建人不发企微通知', async () => {
+		await start({ 'Web/a.md': task({ people: ['mark', 'wang'], assignedTo: ['wang'] }), 'All/wecom.md': '---\nwecomKey: 11111111-2222-3333-4444-555555555555\n---\n' });
+		world.open('Web/a.md');
+		await world.click(world.propertyValue('createdBy'));
+		await pick(picker(), 'anna');
+		await world.tick(15_000);
+		assert.deepEqual(requests, []);
+	});
+});
+
 describe('不归它管的点击原样放行', () => {
 	it('点已有的名字、点名字上的 ×：Obsidian 自己处理', async () => {
 		await start({ 'Web/a.md': task({ people: ['mark', 'anna'] }) });
@@ -207,7 +284,7 @@ describe('不归它管的点击原样放行', () => {
 		await start({ 'Web/a.md': task() });
 		world.open('Web/a.md');
 		assert.ok(untouched(await world.click(world.listValue('tags', []).input)));
-		assert.ok(untouched(await world.click(world.propertyValue('createdBy'))));
+		assert.ok(untouched(await world.click(world.propertyValue('type'))));
 		assert.ok(untouched(await world.click(world.listValue('people', ['mark']).input.closest('.metadata-property'))));
 		assert.ok(untouched(await world.click(world.listValue('people', ['mark'], { pane: null }).input)));
 		nothingHappened();
@@ -274,7 +351,9 @@ describe('窗口本身', () => {
 		assert.equal(picker().isOpen, true);
 		assert.ok(untouched(await world.click(background, { detail: 1 })), 'a single click outside is left to Obsidian, which closes the window');
 		picker().close();
-		assert.ok(untouched(await world.click(background, { detail: 2 })), 'with no window open, double clicks are nobody\'s business');
+		assert.ok(intercepted(await world.click(background, { detail: 2 })), 'the second click of a double click that closed the window goes nowhere either');
+		world.now += 1_000;
+		assert.ok(untouched(await world.click(background, { detail: 2 })), 'a second later, double clicks are nobody\'s business');
 	});
 
 	it('在侧栏的 “文件属性” 里点：改的是当前笔记', async () => {

@@ -3,7 +3,7 @@ import { TextPluginSettingTab, TextPluginSettings, DEFAULT_SETTINGS } from './sr
 import { collaboratorNames, knownNames, openPeopleSuggestionModal, openStatusSuggestionModal, openTemplateSuggestionModal, updateLastEditDate } from './src/assets'
 import { generateAutoText } from './src/autotext'
 import { editNote, validatePeople, validatePeopleInFolder } from './src/validate';
-import { addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setStatusInText, unassignInText } from './src/people';
+import { addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setCreatedByInText, setStatusInText, unassignInText } from './src/people';
 import { PeoplePickerModal, PickerState } from './src/modals';
 import { FRESH_WRITE_MS, LocalEdits, archiveTarget, isArchived, numbered, parseOptions, sameText, touchLastEditDate } from './src/logic';
 import { Notifier, People, parseNotifyConfig, parseWecomId, pickFields } from './src/notify';
@@ -11,7 +11,8 @@ import { SyncHubContext } from './src/synchub';
 
 const STATUS_FILE = 'All/status.md'; // 状态词表：一行一个，顺序就是菜单里的顺序
 const STATUS_KEY = 'status';
-type PeopleField = 'people' | 'assignedTo'; // 属性面板里可以点开选人的两个属性
+type PeopleField = 'people' | 'assignedTo' | 'createdBy'; // 属性面板里可以点开选人的属性
+const DOUBLE_CLICK_MS = 500; // 选人窗口关掉之后这么久以内，双击的第二下也不算数
 const NOTIFY_STORE = 'genvoice-notify'; // 这台电脑上还没发出去的企微通知存在哪个键下
 const NOTIFY_TICK_MS = 5_000;
 const KNOWN_NAMES_TTL_MS = 5_000;
@@ -28,6 +29,7 @@ export default class TextPlugin extends Plugin {
 	private watchedDocuments = new Set<Document>();
 	private statusMenu: { menu: Menu; row: Element } | null = null; // 点 status 弹出来的那个菜单，和它属于哪一行
 	private pickerOpen = false; // 选人窗口开着
+	private pickerClosedAt = Number.NEGATIVE_INFINITY;
 	notifier: Notifier; // 企微通知，说明见 ./src/notify.ts
 	private knownCache: { at: number; names: Set<string> } | null = null;
 
@@ -57,7 +59,7 @@ export default class TextPlugin extends Plugin {
 
 		// 属性面板里点 status：弹出状态词表，见 statusClick()
 		// mousedown 也要拦住，否则输入框会先获得焦点，Obsidian 自己的输入建议就弹出来了
-		// 属性面板里点 people、assignedTo：弹出选人窗口，见 peopleClick()
+		// 属性面板里点 people、assignedTo、createdBy：弹出选人窗口，见 peopleClick()
 		this.registerDomEvent(doc, 'mousedown', (evt) => {
 			if (!this.strayDoubleClick(evt) && this.statusClick(evt) === null && this.peopleClick(evt) === null) return;
 			evt.preventDefault();
@@ -114,13 +116,14 @@ export default class TextPlugin extends Plugin {
 		return frontmatter !== undefined && frontmatter !== null && Object.prototype.hasOwnProperty.call(frontmatter, key);
 	}
 
-	// 功能：点属性面板里 people 或 assignedTo 的值，从协作者名单里选人（实时预览、阅读视图、侧栏的文件属性都一样）
+	// 功能：点属性面板里 people、assignedTo 或 createdBy 的值，从协作者名单里选人（实时预览、阅读视图、侧栏的文件属性都一样）
+	//	- people、assignedTo 可以选好几个人；createdBy 只有一个人，选了就换成他
 	//	- 返回这次点击要改的笔记和属性；不归这个功能管的点击返回 null，Obsidian 照常处理
 	//	- 点已有的名字、点名字上的 ×，不拦：Obsidian 自己会选中或删掉它
 	//	- 按住 Alt / Ctrl / ⌘ / Shift 再点，或者用键盘进到输入框，仍然可以手动输入
 	//	- 没有协作者名单、只读的笔记、属性既不是列表也不是文本时不拦
 	//	- Obsidian 把属性名转成小写放在页面上（assignedTo 是 assignedto），所以先不分大小写地认出这一行，
-	//	  再用 hasProperty() 确认笔记里的属性名确实是 people / assignedTo
+	//	  再用 hasProperty() 确认笔记里的属性名确实是 people / assignedTo / createdBy
 
 	private peopleClick(evt: MouseEvent): { file: TFile; field: PeopleField } | null {
 		if (evt.button !== 0 || evt.altKey || evt.ctrlKey || evt.metaKey || evt.shiftKey) return null;
@@ -130,7 +133,9 @@ export default class TextPlugin extends Plugin {
 		const row = value?.closest('.metadata-property');
 		if (!value || !row) return null;
 		const key = (row.getAttribute('data-property-key') ?? '').toLowerCase();
-		const field: PeopleField | null = key === 'people' ? 'people' : key === 'assignedto' ? 'assignedTo' : null;
+		const field: PeopleField | null = key === 'people' ? 'people'
+			: key === 'assignedto' ? 'assignedTo'
+				: key === 'createdby' ? 'createdBy' : null;
 		if (field === null) return null;
 		if (value.querySelector('.multi-select-container') === null && value.querySelector('.metadata-input-longtext') === null) return null;
 		if (target.closest('.multi-select-pill') !== null) return null;
@@ -140,13 +145,14 @@ export default class TextPlugin extends Plugin {
 		return { file, field };
 	}
 
-	// 选人窗口开着时，双击的第二下不算数：
+	// 选人窗口开着时、和刚关掉的一小会儿里，双击的第二下不算数：
 	//	- 双击属性的值：第一下弹出窗口，第二下落在窗口的背景上，Obsidian 会当成 “点窗口外面” 把它关掉
 	//	- 双击窗口里的一个名字：会加进去又拿掉
+	//	- createdBy 选了就关窗口：双击名字时，第二下会落在窗口后面的笔记上，可能又点开一个窗口
 	// 实测（Obsidian 1.15.1）第一种情况窗口一闪就没了。
 
 	private strayDoubleClick(evt: MouseEvent): boolean {
-		return this.pickerOpen && evt.detail > 1;
+		return evt.detail > 1 && (this.pickerOpen || Date.now() - this.pickerClosedAt < DOUBLE_CLICK_MS);
 	}
 
 	// 这篇笔记的这个属性里现在有谁，以及选人窗口里该列出哪些名字。笔记不在了返回 null
@@ -154,7 +160,7 @@ export default class TextPlugin extends Plugin {
 	private async pickerState(file: TFile, field: PeopleField): Promise<PickerState | null> {
 		if (!(this.app.vault.getAbstractFileByPath(file.path) instanceof TFile)) return null;
 		const now = membersInText(await this.app.vault.read(file), knownNames(this.app, this.settings));
-		const members = field === 'people' ? now.people : now.assignedTo;
+		const members = now[field];
 		return {
 			entries: pickerEntries(collaboratorNames(this.app, this.settings), members),
 			members: new Set(members),
@@ -172,12 +178,17 @@ export default class TextPlugin extends Plugin {
 				this.pickerOpen = false;
 				return;
 			}
-			const modal = new PeoplePickerModal(this.app,
-				field === 'people' ? 'Add or remove people for this note…' : 'Assign this task to… (pick someone again to unassign)',
-				initial,
+			const placeholder = field === 'people' ? 'Add or remove people for this note…'
+				: field === 'assignedTo' ? 'Assign this task to… (pick someone again to unassign)'
+					: 'Who created this note?';
+			const modal = new PeoplePickerModal(this.app, placeholder, initial,
 				() => this.pickerState(file, field),
 				(entry, isMember) => this.togglePerson(file, field, entry.name, isMember),
-				() => { this.pickerOpen = false; });
+				() => {
+					this.pickerOpen = false;
+					this.pickerClosedAt = Date.now();
+				},
+				field === 'createdBy');
 			modal.open();
 		} catch (error) {
 			this.pickerOpen = false;
@@ -185,7 +196,7 @@ export default class TextPlugin extends Plugin {
 		}
 	}
 
-	// 选人窗口里选了一个名字：不在名单里就加进去，在就拿掉
+	// 选人窗口里选了一个名字：不在名单里就加进去，在就拿掉；createdBy 是换成他（已经是他就不动）
 	//	- 加进 assignedTo 和右键菜单的 Assign Task To 是同一个改写：他也会在 people 里
 	//	- 只改这一个属性（加进 assignedTo 时还有 people），最近更改日期换成今天
 
@@ -194,9 +205,9 @@ export default class TextPlugin extends Plugin {
 		if (!(await this.canEdit(file))) return;
 
 		const known = knownNames(this.app, this.settings);
-		const change = field === 'assignedTo'
-			? (isMember ? unassignInText : assignInText)
-			: (isMember ? removePersonInText : addPersonInText);
+		const change = field === 'assignedTo' ? (isMember ? unassignInText : assignInText)
+			: field === 'people' ? (isMember ? removePersonInText : addPersonInText)
+				: setCreatedByInText;
 		const problem = change(await this.app.vault.read(file), name, known).problem;
 		if (problem === 'no-properties') {
 			new Notice('No properties found in current file');

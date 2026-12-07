@@ -91,10 +91,22 @@ export function removePersonInText(text: string, name: string, known: ReadonlySe
 	return { text: setFrontmatterKey(text, 'people', renderList('people', next)) ?? text };
 }
 
-// 这篇笔记的 people 和 assignedTo 里现在有谁（整理过的名字）。没有这个字段、或者写法读不懂时是空的。
-export function membersInText(text: string, known: ReadonlySet<string>): { people: string[]; assignedTo: string[] } {
+// 把 createdBy 换成一个人。创建人只有一个：原来写着谁（哪怕写了几个）都换掉。people 不动。
+export function setCreatedByInText(text: string, name: string, known: ReadonlySet<string>): AssignResult {
+	if (!hasFrontmatter(text)) return { text, problem: 'no-properties' };
+	const createdBy = readFrontmatterList(text, 'createdBy');
+	if (!createdBy) return { text };
+	if (createdBy.items === null) return { text, problem: 'unreadable' };
+	const wanted = cleanNames([name], known);
+	if (wanted.length !== 1) return { text, problem: 'unreadable' }; // 名字整理不成一个人名
+	if (createdBy.items.length === 1 && createdBy.items[0] === wanted[0]) return { text }; // 已经是他了
+	return { text: setFrontmatterKey(text, 'createdBy', renderScalar('createdBy', wanted[0])) ?? text };
+}
+
+// 这篇笔记的 people、assignedTo、createdBy 里现在有谁（整理过的名字）。没有这个字段、或者写法读不懂时是空的。
+export function membersInText(text: string, known: ReadonlySet<string>): { people: string[]; assignedTo: string[]; createdBy: string[] } {
 	const read = (key: string) => cleanNames(readFrontmatterList(text, key)?.items ?? [], known);
-	return { people: read('people'), assignedTo: read('assignedTo') };
+	return { people: read('people'), assignedTo: read('assignedTo'), createdBy: read('createdBy') };
 }
 
 export interface PickerEntry {
