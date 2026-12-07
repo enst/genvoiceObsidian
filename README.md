@@ -109,6 +109,21 @@ npm run dev     # rebuild on change
 - `src/logic.ts`, `src/frontmatter.ts`, `src/people.ts` and `src/notify.ts` hold the decisions, the text rewriting and the notification rules as plain code with no Obsidian imports. They are what the unit tests cover.
 - `test/fake-obsidian.mjs` is the fake Obsidian. It fires events in the order the real application does (measured on Obsidian 1.15.1); `test/plugin.test.mjs` uses it to check what the plugin does when you type, and what it leaves alone when a change arrives by sync; `test/wecom.test.mjs` does the same for the notifications, with a fake network.
 
-`main.js` is committed: it is the file that gets installed. Rebuild it before committing a change to the source, and raise `version` in `manifest.json`.
+`main.js` is committed: it is the file that gets installed. Rebuild it before committing a change to the source.
+
+### Releasing
+
+People get the plugin through BRAT, which installs from the releases of this repository.
+
+1. Raise the version in `manifest.json`, `manifest-beta.json` and `package.json`, and add it to `versions.json`. `manifest-beta.json` is a copy of `manifest.json`: BRAT before 1.1.0 reads it on `main` to decide which release to install.
+2. `npm run build`, `npm test`, commit to `main`.
+3. Tag the commit with the version, and say in the message of the tag what changed; it becomes the text of the release:
+
+   ```
+   git tag -a 1.0.45 -m "What changed, in a few lines"
+   git push origin main 1.0.45
+   ```
+
+Pushing the tag starts `.github/workflows/release.yml`, which checks that the tag is on `main` and equals the version in the two manifests, and publishes a release with `main.js`, `manifest.json` and `styles.css` as they are at that commit. Nothing else publishes a release: a push to `main` without a tag changes nothing for anyone.
 
 Requires Obsidian 1.1.0 or later.

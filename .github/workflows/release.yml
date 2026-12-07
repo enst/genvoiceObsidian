@@ -1,0 +1,67 @@
+# Publishes a release when a version tag is pushed, for example
+#
+#   git tag -a 1.0.45 -m "What changed, in a few lines"
+#   git push origin main 1.0.45
+#
+# BRAT installs from releases, so this is what brings a new version to everyone.
+#
+# Nothing is built here. main.js, manifest.json and styles.css are committed (README, "Development"),
+# and the release carries them exactly as they are at the tagged commit. The message of the tag
+# becomes the text of the release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        run: |
+          # actions/checkout leaves out the message of a tag; fetch the tag itself
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          commit=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+          version=$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but manifest.json says $version"
+            exit 1
+          fi
+          # BRAT before 1.1.0 looks at this file on main to decide which release to install
+          beta=$(python3 -c "import json; print(json.load(open('manifest-beta.json'))['version'])")
+          if [ "$beta" != "$version" ]; then
+            echo "::error::manifest-beta.json says $beta, manifest.json says $version"
+            exit 1
+          fi
+          for file in main.js manifest.json styles.css; do
+            if [ ! -s "$file" ]; then
+              echo "::error::$file is missing or empty"
+              exit 1
+            fi
+          done
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+            echo "See the README for what the plugin does." > "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" main.js manifest.json styles.css \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
