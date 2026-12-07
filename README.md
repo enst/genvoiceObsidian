@@ -12,11 +12,11 @@ The GenVoice team's plugin for task notes in a shared Obsidian vault.
 | People clean-up | After you save a note that has both `people` and `assignedTo` | One name per line, lower case, no duplicates; everyone in `assignedTo` is also in `people` |
 | Archiving | After you set `status: archived` | The note moves to `<top folder>/_Archived/<year>/<month>/<name>_<YYYYMMDDHHmm>.md` |
 | **Status picker** (properties panel) | You click the value of `status` | A menu opens with the choices from `All/status.md`, in the order of that file; the one you pick becomes the `status` |
-| **People picker** (properties panel, since 1.0.44) | You click the value of `people` or `assignedTo` | A window lists the collaborators (the notes in `All/Collaborators/`) with a tick on those already in the list; the name you pick is added, or removed if it was ticked |
+| **People picker** (properties panel) | You click the value of `people` or `assignedTo` | A window lists the collaborators (the notes in `All/Collaborators/`) with a tick on those already in the list; the name you pick is added, or removed if it was ticked |
 | **Set Task Status** (editor menu, and a command you can bind to a hotkey) | You pick a status | The same choices, for the note you are in |
 | **Assign Task To** (editor menu) | You pick a collaborator | `assignedTo` and `people`; choices are the notes in `All/Collaborators/` |
 | **Validate People in Folder** (command) | You run it | People clean-up for every note in the active note's folder and its subfolders |
-| **WeCom notifications** | You assign a task or change its status | Nothing in the vault: a message is posted to the team's WeCom group, see [below](#wecom-notifications-since-1043) |
+| **WeCom notifications** | You assign a task or change its status | Nothing in the vault: a message is posted to the team's WeCom group, see [below](#wecom-notifications) |
 
 The folders and keywords can be changed in the plugin settings. Dashboards built on these properties need the Dataview plugin.
 
@@ -29,7 +29,7 @@ Clicking the value of `people` or `assignedTo` works the same way, with a window
 - A name that is in the list but is not a collaborator (left over from earlier) is shown too, so that you can remove it.
 - The × on a name still removes it, and holding Alt, Ctrl, ⌘ or Shift while clicking, or moving to the value with the keyboard, still lets you type a name by hand.
 
-## Rules the plugin follows (since 1.0.42)
+## Rules the plugin follows
 
 **It only reacts to what you do on this computer.** Obsidian reports a change made by a sync tool exactly like a change you typed: the note is "modified", re-indexed, and reloaded into the editor if it is open. The plugin therefore checks, before every automatic change, that the editor holds text that is not on disk yet, or that the file was written just now while you were working on that note. A colleague's change that arrives by sync is left alone: their copy of the plugin has already handled it. Without this check every computer rewrites and moves the same note at the same moment, which is where conflict copies and duplicate archives come from.
 
@@ -49,7 +49,7 @@ When the vault is synced by SyncHub, the plugin reads the two files SyncHub keep
 
 In a vault without SyncHub nothing is restricted.
 
-## WeCom notifications (since 1.0.43)
+## WeCom notifications
 
 When you assign a task to someone, or change the status of a task, the plugin posts one message to a WeCom (企业微信) group and mentions the people concerned. There is no server involved: the message is sent by the computer on which the change was made.
 
@@ -114,6 +114,8 @@ npm run dev     # rebuild on change
 ### Releasing
 
 People get the plugin through BRAT, which installs from the releases of this repository.
+
+Releases are numbered one after the other: 1.0.18, 1.0.19, 1.0.20. Everything described above is in 1.0.19, the first release after 1.0.18. (Between the two, the version in `manifest.json` was raised with every commit, up to 1.0.44, without anything being released; those numbers are not releases.)
 
 1. Raise the version in `manifest.json`, `manifest-beta.json` and `package.json`, and add it to `versions.json`. `manifest-beta.json` is a copy of `manifest.json`: BRAT before 1.1.0 reads it on `main` to decide which release to install.
 2. `npm run build`, `npm test`, commit to `main`.
