@@ -5,9 +5,27 @@
 //   同步工具改了文件：modify，文件修改时间是对方保存的时间 → 这篇笔记开着的话 editor-change（编辑器内容 = 文件内容）→ changed
 //   vault.process：  内容没变就不写、不触发任何事件；变了：modify → 开着的话 editor-change → changed
 //   打开一篇笔记：    file-open，没有 editor-change
+//   同步工具移动、改名一篇笔记：先 create 新的 → changed，约 0.1 秒后才 delete 旧的；没有 rename
+//   Obsidian 关着时改了的笔记：启动时在布局就绪之前重新索引（changed），布局就绪时缓存里已经是新的
 import momentLib from 'moment';
 
 export const moment = momentLib;
+
+export const Platform = { isDesktopApp: true, isMobile: false, isMobileApp: false };
+
+// 系统通知（页面里的 Notification）：弹出来的都记在这里。click() 是本人点了它
+export const desktopNotifications = [];
+export class FakeNotification {
+	constructor(title, options = {}) {
+		this.title = title;
+		this.body = options.body;
+		this.onclick = null;
+		desktopNotifications.push(this);
+	}
+	click() {
+		if (typeof this.onclick === 'function') this.onclick({});
+	}
+}
 
 export const notices = [];
 export class Notice {
@@ -326,6 +344,8 @@ export class World {
 		this.timers = [];
 		this.intervals = []; // window.setInterval 登记的回调，由 tick() 触发
 		this.storage = new Map(); // 这台电脑上的本机存储（不在库里，不会被同步）
+		this.opened = []; // 插件让 Obsidian 打开的笔记
+		this.appWindow = { minimized: false, calls: [] }; // Obsidian 的窗口：插件对它做了什么
 		this.plugin = null;
 		this.tabEl = new FakeNode('workspace-leaf-content'); // 当前笔记所在的标签页
 		this.sidebarEl = new FakeNode('workspace-leaf-content'); // 侧栏的 “文件属性”，显示的也是当前笔记
@@ -393,6 +413,12 @@ export class World {
 				on: (name, callback) => this.workspaceEvents.on(name, callback),
 				onLayoutReady: (callback) => callback(),
 				getActiveFile: () => this.active,
+				getLeaf: () => ({
+					openFile: async (file) => {
+						this.opened.push(file.path);
+						this.open(file.path);
+					},
+				}),
 				iterateAllLeaves: (callback) => {
 					if (this.active === null) return;
 					callback({ view: { containerEl: this.tabEl, file: this.active } });
@@ -422,7 +448,20 @@ export class World {
 		this.realNow = Date.now;
 		Date.now = () => this.now;
 		globalThis.document = { fake: 'document' };
-		globalThis.window = { setTimeout: (fn) => this.timers.push(fn), setInterval: (fn) => this.intervals.push(fn) };
+		const appWindow = this.appWindow;
+		const electronWindow = {
+			isMinimized: () => appWindow.minimized,
+			restore: () => { appWindow.calls.push('restore'); appWindow.minimized = false; },
+			show: () => appWindow.calls.push('show'),
+			focus: () => appWindow.calls.push('focus'),
+		};
+		globalThis.window = {
+			setTimeout: (fn) => this.timers.push(fn),
+			setInterval: (fn) => this.intervals.push(fn),
+			Notification: FakeNotification,
+			require: (id) => (id === 'electron' ? { remote: { getCurrentWindow: () => electronWindow } } : undefined),
+			focus: () => appWindow.calls.push('window.focus'),
+		};
 		this.plugin = new PluginClass(this.app, { id: 'obsidian-genvoice-plugin' });
 		this.plugin.stored = settings;
 		await this.plugin.onload();
@@ -673,5 +712,27 @@ export class World {
 		}
 		await this.reindex(path);
 		await this.runTimers();
+	}
+
+	// 同步工具删掉了一篇笔记
+	async remoteRemove(path) {
+		this.now += 50;
+		const e = this.entries.get(path);
+		this.entries.delete(path);
+		this.caches.delete(path);
+		if (this.active === e.file) {
+			this.active = null;
+			this.editor = null;
+		}
+		await this.vaultEvents.emit('delete', e.file);
+		await this.settle();
+	}
+
+	// 别人移动或改名了一篇笔记，同步过来：新的先出现（create → changed），旧的随后才删掉。text：新的内容，默认不变
+	async remoteMove(from, to, text = this.text(from)) {
+		const mtime = this.entries.get(from).file.stat.mtime;
+		await this.remoteWrite(to, text, this.now + 50 - mtime);
+		this.now += 100;
+		await this.remoteRemove(from);
 	}
 }

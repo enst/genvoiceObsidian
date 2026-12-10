@@ -43,7 +43,8 @@ var DEFAULT_SETTINGS = {
   templateDetectionStr: "type: task",
   peopleStr: "people:",
   notifyEnabled: true,
-  notifyConfigPath: "All/wecom.md"
+  notifyConfigPath: "All/wecom.md",
+  desktopNotifyEnabled: true
 };
 var TextPluginSettingTab = class extends import_obsidian.PluginSettingTab {
   constructor(app, plugin) {
@@ -132,6 +133,16 @@ var TextPluginSettingTab = class extends import_obsidian.PluginSettingTab {
         }
         await this.plugin.saveSettings();
       })
+    );
+    containerEl.createEl("h1", { text: "Desktop Notifications" });
+    new import_obsidian.Setting(containerEl).setName("Show desktop notifications on this computer").setDesc(import_obsidian.Platform.isDesktopApp ? "When someone else assigns a task to you, or changes the status of a task assigned to you or created by you, a system notification appears here once the change has synced; click it to open the note. Only while Obsidian is open (minimized is fine). Your username must be your name in the collaborators folder." : "Only in the desktop app.").addToggle(
+      (toggle) => toggle.setValue(this.plugin.settings.desktopNotifyEnabled).onChange(async (value) => {
+        this.plugin.settings.desktopNotifyEnabled = value;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Test").setDesc("Shows one right away. If nothing appears, notifications for Obsidian are turned off in the system: on a Mac, System Settings \u2192 Notifications \u2192 Obsidian; on Windows, Settings \u2192 System \u2192 Notifications. A Mac asks only once, the first time Obsidian sends a notification.").addButton(
+      (button) => button.setButtonText("Show a test notification").onClick(() => this.plugin.showDesktopTest())
     );
   }
 };
@@ -1036,6 +1047,12 @@ function parseKey(raw) {
 function folderList(raw) {
   return asList(raw).map((entry) => entry.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter((entry) => entry !== "");
 }
+function parseLanguage(frontmatter) {
+  if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter))
+    return "zh";
+  const raw = frontmatter.language;
+  return typeof raw === "string" && raw.trim().toLowerCase() === "en" ? "en" : "zh";
+}
 function parseNotifyConfig(frontmatter) {
   if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter))
     return null;
@@ -1052,7 +1069,7 @@ function parseNotifyConfig(frontmatter) {
     folders: folderList(fm.folders),
     exclude: folderList(fm.exclude),
     skipStatus: skip,
-    language: typeof fm.language === "string" && fm.language.trim().toLowerCase() === "en" ? "en" : "zh"
+    language: parseLanguage(fm)
   };
 }
 function inFolder(path, folder) {
@@ -1210,7 +1227,8 @@ var Notifier = class {
     else
       this.localSaves.delete(path);
   }
-  // Obsidian 重新索引了这篇笔记。known：协作者名单加自己（小写）
+  // Obsidian 重新索引了这篇笔记。known：协作者名单加自己（小写）。
+  // 返回这次索引之前记住的内容，系统通知（./desktop.ts）拿它和现在的比；不知道之前是什么样时返回 undefined
   indexed(path, fields, known) {
     var _a;
     const now = this.deps.now();
@@ -1219,10 +1237,13 @@ var Notifier = class {
     this.snapshots.set(path, fields);
     const savedAt = this.localSaves.get(path);
     this.localSaves.delete(path);
-    if (savedAt === void 0 || now - savedAt >= INDEX_WAIT_MS)
-      return;
-    if (before === void 0 || !this.enabled)
-      return;
+    if (savedAt !== void 0 && now - savedAt < INDEX_WAIT_MS && before !== void 0 && this.enabled) {
+      this.track(path, before, fields, known, now);
+    }
+    return before;
+  }
+  // 本人在这台电脑上的一次保存：记下它改了谁、改了什么状态，等安静下来再发
+  track(path, before, fields, known, now) {
     const added = fields.assignedTo.filter((name) => known.has(name) && !before.assignedTo.includes(name));
     const removed = before.assignedTo.filter((name) => !fields.assignedTo.includes(name));
     const statusChanged = before.status !== fields.status;
@@ -1269,12 +1290,15 @@ var Notifier = class {
       this.persist();
     }
   }
+  // 笔记删掉了。返回它最后的内容（不知道时 undefined）：系统通知用它认出被移动、改名的笔记
   removed(path) {
+    const fields = this.snapshots.get(path);
     this.snapshots.delete(path);
     this.created.delete(path);
     this.localSaves.delete(path);
     if (this.pending.delete(path))
       this.persist();
+    return fields;
   }
   // ---------------------------------------------------------------- 发送
   // 每隔几秒调用一次：安静下来的改动写成消息，再发一条
@@ -1460,6 +1484,269 @@ var Notifier = class {
   }
 };
 
+// src/desktop.ts
+var LIVE_MS = 15 * 6e4;
+var NEW_NOTE_WAIT_MS = 2e3;
+var MOVE_WINDOW_MS = 6e4;
+var BURST_LIMIT = 3;
+var BURST_WINDOW_MS = 6e4;
+var MAX_STATUS_CHARS = 40;
+var MAX_GONE = 50;
+var MAX_TARGETS = 50;
+var ARCHIVED = "archived";
+function changeFor(me, before, after) {
+  if (me === "")
+    return null;
+  const assigned = after.assignedTo.includes(me) && !before.assignedTo.includes(me);
+  const mine = after.assignedTo.includes(me) || after.createdBy.includes(me);
+  const status = mine && before.status !== null && after.status !== null && before.status !== after.status && after.status.toLowerCase() !== ARCHIVED ? { from: before.status, to: after.status } : null;
+  return assigned || status !== null ? { assigned, status } : null;
+}
+function clip(text, max) {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(0, max).join("") + "\u2026" : text;
+}
+function renderAlert(path, change, language) {
+  const cut = path.lastIndexOf("/");
+  const folder = cut === -1 ? "" : path.slice(0, cut);
+  const from = change.status ? clip(change.status.from, MAX_STATUS_CHARS) : "";
+  const to = change.status ? clip(change.status.to, MAX_STATUS_CHARS) : "";
+  let what;
+  if (language === "en") {
+    if (change.assigned && change.status)
+      what = `Assigned to you; status changed from ${from} to ${to}`;
+    else if (change.assigned)
+      what = "Assigned to you";
+    else
+      what = `Status changed from ${from} to ${to}`;
+  } else {
+    if (change.assigned && change.status)
+      what = `\u6307\u6D3E\u7ED9\u4E86\u4F60\uFF0C\u72B6\u6001\u4ECE ${from} \u6539\u6210\u4E86 ${to}`;
+    else if (change.assigned)
+      what = "\u6307\u6D3E\u7ED9\u4E86\u4F60";
+    else
+      what = `\u72B6\u6001\u4ECE ${from} \u6539\u6210\u4E86 ${to}`;
+  }
+  return { title: titleOf(path), body: folder === "" ? what : `${what}
+${folder}` };
+}
+function renderMore(count, language) {
+  return language === "en" ? { title: "GenVoice", body: `${count} more change${count === 1 ? "" : "s"} to tasks of yours` } : { title: "GenVoice", body: `\u53E6\u5916\u8FD8\u6709 ${count} \u6761\u548C\u4F60\u6709\u5173\u7684\u4EFB\u52A1\u53D8\u5316` };
+}
+function renderTest(language) {
+  return language === "en" ? { title: "GenVoice", body: "Desktop notifications work on this computer. Clicking one brings you back to Obsidian." } : { title: "GenVoice", body: "\u8FD9\u53F0\u7535\u8111\u53EF\u4EE5\u6536\u5230\u7CFB\u7EDF\u901A\u77E5\u4E86\u3002\u70B9\u901A\u77E5\u4F1A\u56DE\u5230 Obsidian\u3002" };
+}
+function watched(path) {
+  return !isArchived(path) && !path.includes(".sync-conflict-");
+}
+function baseName(path) {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+function sameSet(a, b) {
+  return a.length === b.length && a.every((name) => b.includes(name));
+}
+function sameNote(oldPath, oldFields, newPath, newFields) {
+  if (baseName(oldPath) === baseName(newPath))
+    return true;
+  return sameSet(oldFields.assignedTo, newFields.assignedTo) && sameSet(oldFields.createdBy, newFields.createdBy);
+}
+var DesktopAlerts = class {
+  constructor(deps) {
+    this.deps = deps;
+    this.enabled = true;
+    this.me = "";
+    this.language = "zh";
+    this.writtenHere = /* @__PURE__ */ new Map();
+    // 笔记路径 → 这台电脑刚写下它，还没索引
+    this.arrived = /* @__PURE__ */ new Map();
+    // 笔记路径 → 同步过来的新笔记，还没索引
+    this.waiting = /* @__PURE__ */ new Map();
+    // 新笔记：等一会儿再弹
+    this.gone = [];
+    // 刚删掉的笔记
+    this.shownAt = [];
+    // 最近弹过的时间
+    this.missed = 0;
+    // 超过上限、没有弹出来的条数
+    this.targets = /* @__PURE__ */ new Map();
+    // 通知 → 点它打开哪篇笔记
+    this.nextId = 1;
+  }
+  // ---------------------------------------------------------------- 设置
+  // 这台电脑弹不弹。关掉时把等着的也丢掉
+  setEnabled(enabled) {
+    this.enabled = enabled;
+    if (!enabled) {
+      this.waiting.clear();
+      this.missed = 0;
+    }
+  }
+  // 本人的用户名。还是默认的 placeholder 时不知道本人是谁，什么都不弹
+  setMe(username) {
+    const me = username.trim().toLowerCase();
+    this.me = me === "placeholder" ? "" : me;
+  }
+  setLanguage(language) {
+    this.language = language;
+  }
+  // ---------------------------------------------------------------- 笔记的变化
+  // 文件保存了。here：是这台电脑刚刚写下的
+  written(path, here) {
+    if (here)
+      this.writtenHere.set(path, this.deps.now());
+    else
+      this.writtenHere.delete(path);
+  }
+  // 库里新出现了一篇笔记。here：是这台电脑上建的
+  created(path, here) {
+    this.written(path, here);
+    if (here)
+      this.arrived.delete(path);
+    else
+      this.arrived.set(path, this.deps.now());
+  }
+  // Obsidian 重新索引了这篇笔记。before：索引之前记住的内容（不知道时 undefined）；mtime：文件的修改时间
+  indexed(path, before, after, mtime) {
+    const now = this.deps.now();
+    const isNew = this.arrived.delete(path);
+    const wroteAt = this.writtenHere.get(path);
+    this.writtenHere.delete(path);
+    if (wroteAt !== void 0 && now - wroteAt < INDEX_WAIT_MS)
+      return;
+    const waiting = this.waiting.get(path);
+    if (waiting) {
+      waiting.after = after;
+      return;
+    }
+    if (!this.enabled || before === void 0 || !watched(path))
+      return;
+    if (now - mtime >= LIVE_MS)
+      return;
+    if (isNew) {
+      const moved = this.takeGone(path, after);
+      if (moved === null) {
+        if (changeFor(this.me, before, after) !== null)
+          this.waiting.set(path, { path, after, at: now });
+        return;
+      }
+      this.retarget(moved.path, path);
+      before = moved.fields;
+    }
+    this.alert(path, before, after);
+  }
+  renamed(from, to) {
+    for (const map of [this.writtenHere, this.arrived]) {
+      const at = map.get(from);
+      if (at === void 0)
+        continue;
+      map.delete(from);
+      map.set(to, at);
+    }
+    const waiting = this.waiting.get(from);
+    if (waiting) {
+      this.waiting.delete(from);
+      waiting.path = to;
+      this.waiting.set(to, waiting);
+    }
+    this.retarget(from, to);
+  }
+  // 一篇笔记从库里删掉了。fields：它最后的内容（企微通知记下的那一份）
+  removed(path, fields) {
+    const now = this.deps.now();
+    this.writtenHere.delete(path);
+    this.arrived.delete(path);
+    this.waiting.delete(path);
+    if (fields === void 0)
+      return;
+    for (const entry of this.waiting.values()) {
+      if (!sameNote(path, fields, entry.path, entry.after))
+        continue;
+      this.waiting.delete(entry.path);
+      this.retarget(path, entry.path);
+      this.alert(entry.path, fields, entry.after);
+      return;
+    }
+    this.gone = this.gone.filter((item) => now - item.at < MOVE_WINDOW_MS && item.path !== path);
+    this.gone.push({ path, fields, at: now });
+    if (this.gone.length > MAX_GONE)
+      this.gone.shift();
+  }
+  // ---------------------------------------------------------------- 弹出
+  // 每隔几秒调用一次：等够了的新笔记弹出来；超过上限没弹的合成一条
+  tick() {
+    const now = this.deps.now();
+    for (const entry of [...this.waiting.values()]) {
+      if (now - entry.at < NEW_NOTE_WAIT_MS)
+        continue;
+      this.waiting.delete(entry.path);
+      this.alert(entry.path, NO_FIELDS, entry.after);
+    }
+    if (this.missed > 0 && this.enabled && this.room(now)) {
+      const text = renderMore(this.missed, this.language);
+      this.missed = 0;
+      this.shownAt.push(now);
+      this.show(text.title, text.body, null);
+    }
+    for (const map of [this.writtenHere, this.arrived]) {
+      for (const [path, at] of map) {
+        if (now - at >= INDEX_WAIT_MS)
+          map.delete(path);
+      }
+    }
+    this.gone = this.gone.filter((item) => now - item.at < MOVE_WINDOW_MS);
+  }
+  // 弹一条测试通知（不管开关）
+  test() {
+    const text = renderTest(this.language);
+    this.show(text.title, text.body, null);
+  }
+  // 本人点了这条通知：返回要打开的笔记；null 是只回到 Obsidian
+  clicked(id) {
+    var _a;
+    const path = (_a = this.targets.get(id)) != null ? _a : null;
+    this.targets.delete(id);
+    return path;
+  }
+  alert(path, before, after) {
+    const change = changeFor(this.me, before, after);
+    if (change === null)
+      return;
+    const now = this.deps.now();
+    if (!this.room(now)) {
+      this.missed++;
+      return;
+    }
+    this.shownAt.push(now);
+    const text = renderAlert(path, change, this.language);
+    this.show(text.title, text.body, path);
+  }
+  // 最近一分钟弹的还没到上限
+  room(now) {
+    this.shownAt = this.shownAt.filter((at) => now - at < BURST_WINDOW_MS);
+    return this.shownAt.length < BURST_LIMIT;
+  }
+  show(title, body, target) {
+    const id = this.nextId++;
+    this.targets.set(id, target);
+    if (this.targets.size > MAX_TARGETS)
+      this.targets.delete(this.targets.keys().next().value);
+    this.deps.show({ id, title, body });
+  }
+  takeGone(path, after) {
+    const now = this.deps.now();
+    this.gone = this.gone.filter((item) => now - item.at < MOVE_WINDOW_MS);
+    const index = this.gone.findIndex((item) => sameNote(item.path, item.fields, path, after));
+    return index === -1 ? null : this.gone.splice(index, 1)[0];
+  }
+  // 通知指向的笔记移动了：点它时打开新的位置
+  retarget(from, to) {
+    for (const [id, target] of this.targets) {
+      if (target === from)
+        this.targets.set(id, to);
+    }
+  }
+};
+
 // src/synchub.ts
 var CONFIG_FILE = ".synchub/client-config.json";
 var PERMISSIONS_FILE = ".synchub/permissions.json";
@@ -1511,6 +1798,7 @@ var NOTIFY_STORE = "genvoice-notify";
 var NOTIFY_TICK_MS = 5e3;
 var KNOWN_NAMES_TTL_MS = 5e3;
 var QUIT_WAIT_MS = 3e3;
+var KEEP_NOTIFICATIONS = 20;
 var TextPlugin = class extends import_obsidian6.Plugin {
   constructor() {
     super(...arguments);
@@ -1528,7 +1816,8 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.pickerOpen = false;
     // 选人窗口开着
     this.pickerClosedAt = Number.NEGATIVE_INFINITY;
-    // 企微通知，说明见 ./src/notify.ts
+    // 系统通知，说明见 ./src/desktop.ts
+    this.desktopShown = [];
     this.knownCache = null;
   }
   async loadStatusOptions() {
@@ -2010,11 +2299,12 @@ var TextPlugin = class extends import_obsidian6.Plugin {
   }
   loadNotifyConfig() {
     const file = this.app.vault.getAbstractFileByPath(this.settings.notifyConfigPath);
+    const cache = file instanceof import_obsidian6.TFile ? this.app.metadataCache.getFileCache(file) : null;
+    this.desktop.setLanguage(parseLanguage(cache == null ? void 0 : cache.frontmatter));
     if (!(file instanceof import_obsidian6.TFile)) {
       this.notifier.setConfig(null);
       return;
     }
-    const cache = this.app.metadataCache.getFileCache(file);
     if (!cache) {
       this.notifier.setConfig(null);
       return;
@@ -2031,7 +2321,63 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.knownCache = null;
     this.notifier.setActor(this.settings.username);
     this.notifier.setEnabled(this.settings.notifyEnabled);
+    this.desktop.setMe(this.settings.username);
+    this.desktop.setEnabled(this.settings.desktopNotifyEnabled && this.desktopAvailable());
     this.loadNotifyConfig();
+  }
+  // 功能：系统通知（别人的改动同步过来、和本人有关时，在这台电脑上弹一条，点它打开那篇笔记）
+  //	- 什么时候弹、弹什么在 ./src/desktop.ts；这里只负责弹出来、点了之后回到 Obsidian 打开笔记
+  //	- 用的是 Obsidian（Electron）页面里的 Notification，macOS、Windows 上就是系统通知；手机上没有
+  desktopAvailable() {
+    return import_obsidian6.Platform.isDesktopApp && typeof window.Notification === "function";
+  }
+  showDesktop(alert) {
+    if (!this.desktopAvailable())
+      return;
+    const Native = window.Notification;
+    const notification = new Native(alert.title, { body: alert.body });
+    notification.onclick = () => {
+      const path = this.desktop.clicked(alert.id);
+      this.bringToFront();
+      if (path !== null)
+        void this.openNote(path);
+    };
+    this.desktopShown.push(notification);
+    if (this.desktopShown.length > KEEP_NOTIFICATIONS)
+      this.desktopShown.shift();
+  }
+  showDesktopTest() {
+    if (!this.desktopAvailable()) {
+      new import_obsidian6.Notice("Desktop notifications are not available here");
+      return;
+    }
+    this.desktop.test();
+  }
+  // 点了通知：把 Obsidian 的窗口拿到最前面（最小化了就还原）
+  bringToFront() {
+    var _a, _b, _c;
+    try {
+      const electron = (_a = window.require) == null ? void 0 : _a.call(window, "electron");
+      const win = (_c = (_b = electron == null ? void 0 : electron.remote) == null ? void 0 : _b.getCurrentWindow) == null ? void 0 : _c.call(_b);
+      if (win) {
+        if (win.isMinimized())
+          win.restore();
+        win.show();
+        win.focus();
+        return;
+      }
+    } catch (error) {
+      console.error("GenVoice: could not bring the window to the front:", error);
+    }
+    window.focus();
+  }
+  async openNote(path) {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof import_obsidian6.TFile)) {
+      new import_obsidian6.Notice(`This note is no longer there: ${path}`);
+      return;
+    }
+    await this.app.workspace.getLeaf(false).openFile(file);
   }
   // 还没发出去的通知存在这台电脑上，不放进库里：放进库里会被同步出去，别的电脑就会替它再发一遍
   loadNotifyState() {
@@ -2085,6 +2431,10 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       },
       people: () => this.people()
     });
+    this.desktop = new DesktopAlerts({
+      now: () => Date.now(),
+      show: (alert) => this.notifyStep(() => this.showDesktop(alert))
+    });
     this.applyNotifySettings();
     this.addSettingTab(new TextPluginSettingTab(this.app, this));
     this.watchInput(document);
@@ -2100,11 +2450,15 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       });
       this.registerInterval(window.setInterval(() => {
         this.notifier.tick().catch((error) => console.error("GenVoice: could not send notifications:", error));
+        this.notifyStep(() => this.desktop.tick());
       }, NOTIFY_TICK_MS));
       this.registerEvent(this.app.vault.on("create", (file) => {
         if (!(file instanceof import_obsidian6.TFile) || file.extension !== "md")
           return;
-        this.notifyStep(() => this.notifier.noteCreated(file.path));
+        this.notifyStep(() => {
+          this.notifier.noteCreated(file.path);
+          this.desktop.created(file.path, Math.abs(Date.now() - file.stat.mtime) < FRESH_WRITE_MS);
+        });
         window.setTimeout(() => void this.offerTemplate(file), 500);
       }));
     });
@@ -2123,6 +2477,7 @@ var TextPlugin = class extends import_obsidian6.Plugin {
         const age = now - file.stat.mtime;
         const local = this.local.saved(file.path, now, age, this.isActive(file));
         this.notifyStep(() => this.notifier.saved(file.path, local && Math.abs(age) < FRESH_WRITE_MS && !this.skipNotify(file.path) && this.synchub.canWrite(file.path)));
+        this.notifyStep(() => this.desktop.written(file.path, Math.abs(age) < FRESH_WRITE_MS));
       }
       if (file.path === STATUS_FILE)
         void this.loadStatusOptions();
@@ -2131,6 +2486,7 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       this.local.renamed(oldPath, file.path);
       this.notifyStep(() => {
         this.notifier.renamed(oldPath, file.path);
+        this.desktop.renamed(oldPath, file.path);
         this.knownCache = null;
         if (oldPath === this.settings.notifyConfigPath || file.path === this.settings.notifyConfigPath)
           this.loadNotifyConfig();
@@ -2139,7 +2495,7 @@ var TextPlugin = class extends import_obsidian6.Plugin {
     this.registerEvent(this.app.vault.on("delete", (file) => {
       this.local.removed(file.path);
       this.notifyStep(() => {
-        this.notifier.removed(file.path);
+        this.desktop.removed(file.path, this.notifier.removed(file.path));
         this.knownCache = null;
         if (file.path === this.settings.notifyConfigPath)
           this.loadNotifyConfig();
@@ -2157,9 +2513,12 @@ var TextPlugin = class extends import_obsidian6.Plugin {
       var _a;
       this.notifyStep(() => {
         const known = this.known();
-        this.notifier.indexed(file.path, pickFields(cache.frontmatter, known), known);
+        const fields = pickFields(cache.frontmatter, known);
+        const before = this.notifier.indexed(file.path, fields, known);
         if (file.path === this.settings.notifyConfigPath)
           this.loadNotifyConfig();
+        if (!this.skipNotify(file.path))
+          this.desktop.indexed(file.path, before, fields, file.stat.mtime);
       });
       if (!this.local.indexed(file.path, Date.now()))
         return;
@@ -2237,6 +2596,11 @@ var TextPlugin = class extends import_obsidian6.Plugin {
         (result) => new import_obsidian6.Notice(result, 1e4),
         (error) => console.error("GenVoice: test notification failed:", error)
       )
+    });
+    this.addCommand({
+      id: "show-desktop-test",
+      name: "Show a test desktop notification",
+      callback: () => this.showDesktopTest()
     });
     this.addCommand({
       id: "validate-people-in-folder",

@@ -7,6 +7,7 @@
 //      （main.ts 判断，规则见 ./logic.ts 的 LocalEdits）。别人的改动同步过来时只更新记住的值
 //   3. 同一篇笔记安静一会儿才发：连着改几下合成一条，改了又改回去的不发
 //   4. 发不出去的留着重试，存在这台电脑上（不随库同步，否则别的电脑会替它再发一遍）
+// 第 1 步记住的内容，系统通知（./desktop.ts）也用：别人的改动同步过来时，拿它和改后的比。
 
 import { INDEX_WAIT_MS, asList, cleanNames } from './logic';
 
@@ -56,6 +57,14 @@ function folderList(raw: unknown): string[] {
 	return asList(raw).map((entry) => entry.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter((entry) => entry !== '');
 }
 
+// 设置笔记里的 language：企微消息和系统通知（./desktop.ts）用中文（zh，默认）还是英文（en）。
+// 没有设置笔记、没有 key 时也看它，因为系统通知不需要 key
+export function parseLanguage(frontmatter: unknown): 'zh' | 'en' {
+	if (!frontmatter || typeof frontmatter !== 'object' || Array.isArray(frontmatter)) return 'zh';
+	const raw = (frontmatter as Record<string, unknown>).language;
+	return typeof raw === 'string' && raw.trim().toLowerCase() === 'en' ? 'en' : 'zh';
+}
+
 // 设置笔记的属性 → 设置。key 没写或者不像 key 时返回 null（不发通知）
 export function parseNotifyConfig(frontmatter: unknown): NotifyConfig | null {
 	if (!frontmatter || typeof frontmatter !== 'object' || Array.isArray(frontmatter)) return null;
@@ -73,7 +82,7 @@ export function parseNotifyConfig(frontmatter: unknown): NotifyConfig | null {
 		folders: folderList(fm.folders),
 		exclude: folderList(fm.exclude),
 		skipStatus: skip,
-		language: typeof fm.language === 'string' && fm.language.trim().toLowerCase() === 'en' ? 'en' : 'zh',
+		language: parseLanguage(fm),
 	};
 }
 
@@ -298,17 +307,24 @@ export class Notifier {
 		else this.localSaves.delete(path); // 别人的改动落在了本机的保存之后：分不清谁改了什么，就不算本人的
 	}
 
-	// Obsidian 重新索引了这篇笔记。known：协作者名单加自己（小写）
-	indexed(path: string, fields: Fields, known: ReadonlySet<string>): void {
+	// Obsidian 重新索引了这篇笔记。known：协作者名单加自己（小写）。
+	// 返回这次索引之前记住的内容，系统通知（./desktop.ts）拿它和现在的比；不知道之前是什么样时返回 undefined
+	indexed(path: string, fields: Fields, known: ReadonlySet<string>): Fields | undefined {
 		const now = this.deps.now();
 		const before = this.snapshots.get(path) ?? (this.created.has(path) ? NO_FIELDS : undefined);
 		this.created.delete(path);
 		this.snapshots.set(path, fields);
 		const savedAt = this.localSaves.get(path);
 		this.localSaves.delete(path);
-		if (savedAt === undefined || now - savedAt >= INDEX_WAIT_MS) return; // 不是这台电脑刚保存的
-		if (before === undefined || !this.enabled) return; // 不知道之前是什么样，就没法说改了什么
+		// 不是这台电脑刚保存的；或者不知道之前是什么样，就没法说改了什么
+		if (savedAt !== undefined && now - savedAt < INDEX_WAIT_MS && before !== undefined && this.enabled) {
+			this.track(path, before, fields, known, now);
+		}
+		return before;
+	}
 
+	// 本人在这台电脑上的一次保存：记下它改了谁、改了什么状态，等安静下来再发
+	private track(path: string, before: Fields, fields: Fields, known: ReadonlySet<string>, now: number): void {
 		const added = fields.assignedTo.filter((name) => known.has(name) && !before.assignedTo.includes(name));
 		const removed = before.assignedTo.filter((name) => !fields.assignedTo.includes(name));
 		const statusChanged = before.status !== fields.status;
@@ -353,11 +369,14 @@ export class Notifier {
 		}
 	}
 
-	removed(path: string): void {
+	// 笔记删掉了。返回它最后的内容（不知道时 undefined）：系统通知用它认出被移动、改名的笔记
+	removed(path: string): Fields | undefined {
+		const fields = this.snapshots.get(path);
 		this.snapshots.delete(path);
 		this.created.delete(path);
 		this.localSaves.delete(path);
 		if (this.pending.delete(path)) this.persist();
+		return fields;
 	}
 
 	// ---------------------------------------------------------------- 发送

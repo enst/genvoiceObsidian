@@ -1,4 +1,4 @@
-import { Editor, Menu, Notice, Plugin, TFile, moment, requestUrl } from 'obsidian';
+import { Editor, Menu, Notice, Platform, Plugin, TFile, moment, requestUrl } from 'obsidian';
 import { TextPluginSettingTab, TextPluginSettings, DEFAULT_SETTINGS } from './src/settings';
 import { collaboratorNames, knownNames, openPeopleSuggestionModal, openStatusSuggestionModal, openTemplateSuggestionModal, updateLastEditDate } from './src/assets'
 import { generateAutoText } from './src/autotext'
@@ -6,7 +6,8 @@ import { editNote, validatePeople, validatePeopleInFolder } from './src/validate
 import { addPersonInText, assignInText, membersInText, pickerEntries, removePersonInText, setCreatedByInText, setStatusInText, unassignInText } from './src/people';
 import { PeoplePickerModal, PickerState } from './src/modals';
 import { FRESH_WRITE_MS, LocalEdits, archiveTarget, isArchived, numbered, parseOptions, sameText, touchLastEditDate } from './src/logic';
-import { Notifier, People, parseNotifyConfig, parseWecomId, pickFields } from './src/notify';
+import { Notifier, People, parseLanguage, parseNotifyConfig, parseWecomId, pickFields } from './src/notify';
+import { DesktopAlert, DesktopAlerts } from './src/desktop';
 import { SyncHubContext } from './src/synchub';
 
 const STATUS_FILE = 'All/status.md'; // 状态词表：一行一个，顺序就是菜单里的顺序
@@ -17,6 +18,7 @@ const NOTIFY_STORE = 'genvoice-notify'; // 这台电脑上还没发出去的企�
 const NOTIFY_TICK_MS = 5_000;
 const KNOWN_NAMES_TTL_MS = 5_000;
 const QUIT_WAIT_MS = 3_000; // 退出 Obsidian 时最多为发通知等这么久；没发完的已经存下，下次打开再发
+const KEEP_NOTIFICATIONS = 20; // 最近弹出的这么多条系统通知留着引用
 
 export default class TextPlugin extends Plugin {
 	settings: TextPluginSettings;
@@ -31,6 +33,8 @@ export default class TextPlugin extends Plugin {
 	private pickerOpen = false; // 选人窗口开着
 	private pickerClosedAt = Number.NEGATIVE_INFINITY;
 	notifier: Notifier; // 企微通知，说明见 ./src/notify.ts
+	desktop: DesktopAlerts; // 系统通知，说明见 ./src/desktop.ts
+	private desktopShown: Notification[] = [];
 	private knownCache: { at: number; names: Set<string> } | null = null;
 
 	private async loadStatusOptions() {
@@ -505,11 +509,12 @@ export default class TextPlugin extends Plugin {
 
 	private loadNotifyConfig() {
 		const file = this.app.vault.getAbstractFileByPath(this.settings.notifyConfigPath);
+		const cache = file instanceof TFile ? this.app.metadataCache.getFileCache(file) : null;
+		this.desktop.setLanguage(parseLanguage(cache?.frontmatter)); // 系统通知不需要 key，语言照样看设置笔记
 		if (!(file instanceof TFile)) {
 			this.notifier.setConfig(null);
 			return;
 		}
-		const cache = this.app.metadataCache.getFileCache(file);
 		if (!cache) {
 			this.notifier.setConfig(null); // Obsidian 还没索引到它：索引完会再来一次
 			return;
@@ -527,7 +532,66 @@ export default class TextPlugin extends Plugin {
 		this.knownCache = null;
 		this.notifier.setActor(this.settings.username);
 		this.notifier.setEnabled(this.settings.notifyEnabled);
+		this.desktop.setMe(this.settings.username);
+		this.desktop.setEnabled(this.settings.desktopNotifyEnabled && this.desktopAvailable());
 		this.loadNotifyConfig();
+	}
+
+	// 功能：系统通知（别人的改动同步过来、和本人有关时，在这台电脑上弹一条，点它打开那篇笔记）
+	//	- 什么时候弹、弹什么在 ./src/desktop.ts；这里只负责弹出来、点了之后回到 Obsidian 打开笔记
+	//	- 用的是 Obsidian（Electron）页面里的 Notification，macOS、Windows 上就是系统通知；手机上没有
+
+	private desktopAvailable(): boolean {
+		return Platform.isDesktopApp && typeof (window as unknown as { Notification?: unknown }).Notification === 'function';
+	}
+
+	private showDesktop(alert: DesktopAlert) {
+		if (!this.desktopAvailable()) return;
+		const Native = (window as unknown as { Notification: typeof Notification }).Notification;
+		const notification = new Native(alert.title, { body: alert.body });
+		notification.onclick = () => {
+			const path = this.desktop.clicked(alert.id);
+			this.bringToFront();
+			if (path !== null) void this.openNote(path);
+		};
+		// 留着引用：Electron 里被回收掉的通知，点了没有反应
+		this.desktopShown.push(notification);
+		if (this.desktopShown.length > KEEP_NOTIFICATIONS) this.desktopShown.shift();
+	}
+
+	showDesktopTest() {
+		if (!this.desktopAvailable()) {
+			new Notice('Desktop notifications are not available here');
+			return;
+		}
+		this.desktop.test();
+	}
+
+	// 点了通知：把 Obsidian 的窗口拿到最前面（最小化了就还原）
+	private bringToFront() {
+		try {
+			const electron = (window as unknown as { require?: (id: string) => unknown }).require?.('electron') as
+				{ remote?: { getCurrentWindow?: () => { isMinimized(): boolean; restore(): void; show(): void; focus(): void } } } | undefined;
+			const win = electron?.remote?.getCurrentWindow?.();
+			if (win) {
+				if (win.isMinimized()) win.restore();
+				win.show();
+				win.focus();
+				return;
+			}
+		} catch (error) {
+			console.error('GenVoice: could not bring the window to the front:', error);
+		}
+		window.focus();
+	}
+
+	private async openNote(path: string) {
+		const file = this.app.vault.getAbstractFileByPath(path);
+		if (!(file instanceof TFile)) {
+			new Notice(`This note is no longer there: ${path}`);
+			return;
+		}
+		await this.app.workspace.getLeaf(false).openFile(file);
 	}
 
 	// 还没发出去的通知存在这台电脑上，不放进库里：放进库里会被同步出去，别的电脑就会替它再发一遍
@@ -585,6 +649,10 @@ export default class TextPlugin extends Plugin {
 			warn: (message) => { new Notice(message, 10000); },
 			people: () => this.people(),
 		});
+		this.desktop = new DesktopAlerts({
+			now: () => Date.now(),
+			show: (alert) => this.notifyStep(() => this.showDesktop(alert)),
+		});
 		this.applyNotifySettings();
 		this.addSettingTab(new TextPluginSettingTab(this.app, this));
 
@@ -603,12 +671,17 @@ export default class TextPlugin extends Plugin {
 			});
 			this.registerInterval(window.setInterval(() => {
 				this.notifier.tick().catch((error) => console.error('GenVoice: could not send notifications:', error));
+				this.notifyStep(() => this.desktop.tick());
 			}, NOTIFY_TICK_MS));
 
 			// obsidian 启动时，库里已有的每个文件都会触发一次 create，所以等布局就绪后再监听
 			this.registerEvent(this.app.vault.on('create', (file) => { // 创建文档时触发
 				if (!(file instanceof TFile) || file.extension !== 'md') return;
-				this.notifyStep(() => this.notifier.noteCreated(file.path));
+				this.notifyStep(() => {
+					this.notifier.noteCreated(file.path);
+					// 系统通知：这台电脑上建的笔记，修改时间是刚刚；同步过来的带着对方电脑上的时间
+					this.desktop.created(file.path, Math.abs(Date.now() - file.stat.mtime) < FRESH_WRITE_MS);
+				});
 				window.setTimeout(() => void this.offerTemplate(file), 500);
 			}));
 		});
@@ -630,6 +703,8 @@ export default class TextPlugin extends Plugin {
 				// 只读的笔记也不通知：在 SyncHub 里，对它的改动会被退回
 				this.notifyStep(() => this.notifier.saved(file.path, local && Math.abs(age) < FRESH_WRITE_MS
 					&& !this.skipNotify(file.path) && this.synchub.canWrite(file.path)));
+				// 系统通知只看这次保存是不是这台电脑写的，不管是谁、用什么写的：这台电脑上的改动都不弹
+				this.notifyStep(() => this.desktop.written(file.path, Math.abs(age) < FRESH_WRITE_MS));
 			}
 			if (file.path === STATUS_FILE) void this.loadStatusOptions();
 		}));
@@ -638,6 +713,7 @@ export default class TextPlugin extends Plugin {
 			this.local.renamed(oldPath, file.path);
 			this.notifyStep(() => {
 				this.notifier.renamed(oldPath, file.path);
+				this.desktop.renamed(oldPath, file.path);
 				this.knownCache = null;
 				if (oldPath === this.settings.notifyConfigPath || file.path === this.settings.notifyConfigPath) this.loadNotifyConfig();
 			});
@@ -645,7 +721,7 @@ export default class TextPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on('delete', (file) => {
 			this.local.removed(file.path);
 			this.notifyStep(() => {
-				this.notifier.removed(file.path);
+				this.desktop.removed(file.path, this.notifier.removed(file.path));
 				this.knownCache = null;
 				if (file.path === this.settings.notifyConfigPath) this.loadNotifyConfig();
 			});
@@ -668,11 +744,14 @@ export default class TextPlugin extends Plugin {
 		//	- cache.frontmatter?.status === 'archived' 时归档
 
 		this.registerEvent(this.app.metadataCache.on("changed", async (file, data, cache) => { // metadataCache有改动时触发
-			// 企微通知要看每一次索引：别人的改动也要记下来，下次才知道本人改了什么
+			// 企微通知要看每一次索引：别人的改动也要记下来，下次才知道本人改了什么。
+			// 系统通知拿记下的和现在的比，看别人的改动和本人有没有关系
 			this.notifyStep(() => {
 				const known = this.known();
-				this.notifier.indexed(file.path, pickFields(cache.frontmatter, known), known);
+				const fields = pickFields(cache.frontmatter, known);
+				const before = this.notifier.indexed(file.path, fields, known);
 				if (file.path === this.settings.notifyConfigPath) this.loadNotifyConfig();
+				if (!this.skipNotify(file.path)) this.desktop.indexed(file.path, before, fields, file.stat.mtime);
 			});
 			if (!this.local.indexed(file.path, Date.now())) return;
 			if (file.path.startsWith(this.settings.templateFolderPath)) return; // 不动 template
@@ -758,6 +837,13 @@ export default class TextPlugin extends Plugin {
 			callback: () => void this.notifier.sendTest().then(
 				(result) => new Notice(result, 10000),
 				(error) => console.error('GenVoice: test notification failed:', error)),
+		});
+
+		// 添加命令：弹一条系统通知试试（Mac 上第一次会问要不要允许 Obsidian 发通知）
+		this.addCommand({
+			id: 'show-desktop-test',
+			name: 'Show a test desktop notification',
+			callback: () => this.showDesktopTest(),
 		});
 
 		// 添加命令：验证当前文件夹下的所有.md文件的people和assignedTo字段

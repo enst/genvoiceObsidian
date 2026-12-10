@@ -17,6 +17,7 @@ The GenVoice team's plugin for task notes in a shared Obsidian vault.
 | **Assign Task To** (editor menu) | You pick a collaborator | `assignedTo` and `people`; choices are the notes in `All/Collaborators/` |
 | **Validate People in Folder** (command) | You run it | People clean-up for every note in the active note's folder and its subfolders |
 | **WeCom notifications** | You assign a task or change its status | Nothing in the vault: a message is posted to the team's WeCom group, see [below](#wecom-notifications) |
+| **Desktop notifications** | Someone else assigns a task to you, or changes the status of one of yours, and the change reaches this computer | Nothing in the vault: a system notification on this computer; click it to open the note, see [below](#desktop-notifications) |
 
 The folders and keywords can be changed in the plugin settings. Dashboards built on these properties need the Dataview plugin.
 
@@ -97,6 +98,28 @@ Without a server there are no scheduled reminders (due dates, daily summaries) a
 
 Anyone who has the key can post to the group. It belongs in the vault and nowhere public: not in this repository, not in an issue, not in a screenshot. The plugin only ever posts to WeCom's own address (`qyapi.weixin.qq.com`), whatever the settings note says, so editing that note cannot send the messages anywhere else. When someone leaves the team, replace the message push in the group and put the new key in the settings note.
 
+## Desktop notifications
+
+When a change made by someone else reaches your computer and concerns you, the plugin shows a system notification: top right on a Mac, bottom right on Windows. Click it and Obsidian comes to the front, restored if it was minimized, with the note open.
+
+| A change synced from someone else | Notification |
+| --- | --- |
+| Adds you to `assignedTo` | **Fix login**<br>指派给了你<br>Web |
+| Changes the `status` of a task assigned to you or created by you | **Fix login**<br>状态从 open 改成了 closed<br>Web |
+
+The title is the note's, the last line its folder. It is the other side of the WeCom notifications: a WeCom message is sent by the computer where a change was made, while a desktop notification can only appear on your own screen, so it is shown by the computer the change arrives at. Nothing needs to be set up in the vault; the language follows `language` in the WeCom settings note (Chinese by default).
+
+- **Only changes that come from elsewhere.** A file written on this computer, by you, by the plugin or by any other program, has the moment it was written as its modification time. A file written by a sync tool carries the time it was saved on the other computer, and syncing takes at least a few seconds. That is how the two are told apart.
+- **Only while Obsidian is open.** Minimized or behind other windows is fine. With its window closed (on Windows, closing the window quits Obsidian) nothing is shown. A change saved more than 15 minutes before it arrives, because Obsidian was closed or the computer asleep, is not shown either.
+- A new note is shown a couple of seconds after it arrives. A note that someone moved or renamed arrives as a new note followed by the deletion of the old one, and is not announced as new.
+- At most three notifications a minute; anything beyond that is summed up in one.
+- `archived` is not announced, nor are notes in `_Archived`, templates, the settings note and sync conflict copies. A status filled in for the first time is not a change.
+- **It does not say who made the change**: the vault records when a note was last edited, not by whom. A change you made yourself on another of your computers is announced too.
+- Your username in the plugin settings must be your name in `All/Collaborators/`. While it is `placeholder` nothing is shown.
+- **Show desktop notifications on this computer** in the plugin settings turns it off for one computer. **Show a test notification** next to it (also the command **Show a test desktop notification**) shows one at once.
+- **If the test notification does not appear, notifications for Obsidian are turned off in the system**: on a Mac, System Settings → Notifications → Obsidian → Allow notifications; on Windows, Settings → System → Notifications. The plugin cannot tell: Obsidian reports every notification as shown either way. A Mac asks once, the first time Obsidian sends a notification; if Obsidian was turned off there before, it shows nothing and does not ask again.
+- The mobile app has no system notifications.
+
 ## Development
 
 ```
@@ -107,8 +130,8 @@ npm run dev     # rebuild on change
 ```
 
 - `main.ts` wires Obsidian's events to the features.
-- `src/logic.ts`, `src/frontmatter.ts`, `src/people.ts` and `src/notify.ts` hold the decisions, the text rewriting and the notification rules as plain code with no Obsidian imports. They are what the unit tests cover.
-- `test/fake-obsidian.mjs` is the fake Obsidian. It fires events in the order the real application does (measured on Obsidian 1.15.1); `test/plugin.test.mjs` uses it to check what the plugin does when you type, and what it leaves alone when a change arrives by sync; `test/wecom.test.mjs` does the same for the notifications, with a fake network.
+- `src/logic.ts`, `src/frontmatter.ts`, `src/people.ts`, `src/notify.ts` and `src/desktop.ts` hold the decisions, the text rewriting and the notification rules as plain code with no Obsidian imports. They are what the unit tests cover.
+- `test/fake-obsidian.mjs` is the fake Obsidian. It fires events in the order the real application does (measured on Obsidian 1.15.1); `test/plugin.test.mjs` uses it to check what the plugin does when you type, and what it leaves alone when a change arrives by sync; `test/wecom.test.mjs` does the same for the WeCom notifications, with a fake network, and `test/desktop-plugin.test.mjs` for the desktop notifications, with a fake `Notification`.
 
 `main.js` is committed: it is the file that gets installed. Rebuild it before committing a change to the source.
 
@@ -116,7 +139,7 @@ npm run dev     # rebuild on change
 
 People get the plugin through BRAT, which installs from the releases of this repository.
 
-Releases are numbered one after the other: 1.0.18, 1.0.19, 1.0.20. Nearly everything described above came with 1.0.19, the first release after 1.0.18; picking `createdBy` came with 1.0.20. (Between the two, the version in `manifest.json` was raised with every commit, up to 1.0.44, without anything being released; those numbers are not releases.)
+Releases are numbered one after the other: 1.0.18, 1.0.19, 1.0.20, 1.0.21. Nearly everything described above came with 1.0.19, the first release after 1.0.18; picking `createdBy` came with 1.0.20; desktop notifications came with 1.0.21. (Between the two, the version in `manifest.json` was raised with every commit, up to 1.0.44, without anything being released; those numbers are not releases.)
 
 1. Raise the version in `manifest.json`, `manifest-beta.json` and `package.json`, and add it to `versions.json`. `manifest-beta.json` is a copy of `manifest.json`: BRAT before 1.1.0 reads it on `main` to decide which release to install.
 2. `npm run build`, `npm test`, commit to `main`.

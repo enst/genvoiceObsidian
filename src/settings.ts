@@ -1,5 +1,5 @@
 import TextPlugin from "../main";
-import { App, PluginSettingTab, Setting } from "obsidian";
+import { App, Platform, PluginSettingTab, Setting } from "obsidian";
 
 // 设置里可改数据
 
@@ -16,6 +16,7 @@ export interface TextPluginSettings {
     peopleStr: string; // 代表文档相关人员的字符
 	notifyEnabled: boolean; // 这台电脑发不发企微通知
 	notifyConfigPath: string; // 企微通知的设置笔记（里面有群消息推送的 key）
+	desktopNotifyEnabled: boolean; // 这台电脑弹不弹系统通知
 }
 
 // 默认设置
@@ -33,6 +34,7 @@ export const DEFAULT_SETTINGS: Partial<TextPluginSettings> = {
     peopleStr: "people:",
 	notifyEnabled: true,
 	notifyConfigPath: "All/wecom.md",
+	desktopNotifyEnabled: true,
 };
 
 // 搭建设置 interface
@@ -174,6 +176,29 @@ export class TextPluginSettingTab extends PluginSettingTab {
                     }
                     await this.plugin.saveSettings();
                 })
+            )
+
+        containerEl.createEl('h1', { text: 'Desktop Notifications'});
+
+        new Setting(containerEl)
+            .setName('Show desktop notifications on this computer')
+            .setDesc(Platform.isDesktopApp
+                ? 'When someone else assigns a task to you, or changes the status of a task assigned to you or created by you, a system notification appears here once the change has synced; click it to open the note. Only while Obsidian is open (minimized is fine). Your username must be your name in the collaborators folder.'
+                : 'Only in the desktop app.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.desktopNotifyEnabled)
+                .onChange(async (value) => {
+                    this.plugin.settings.desktopNotifyEnabled = value;
+                    await this.plugin.saveSettings();
+                })
+            )
+
+        new Setting(containerEl)
+            .setName('Test')
+            .setDesc('Shows one right away. If nothing appears, notifications for Obsidian are turned off in the system: on a Mac, System Settings → Notifications → Obsidian; on Windows, Settings → System → Notifications. A Mac asks only once, the first time Obsidian sends a notification.')
+            .addButton(button => button
+                .setButtonText('Show a test notification')
+                .onClick(() => this.plugin.showDesktopTest())
             )
     }   
 }
